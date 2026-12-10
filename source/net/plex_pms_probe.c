@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #ifdef __PPU__
+#include "meminfo.h"
 #include <lv2/systime.h>
 #include <lv2/system.h>
 #include <sys/thread.h>
@@ -645,6 +646,11 @@ static PlexDiscoveryIO pms_request(PlexDiscoveryAccount *account,const PlexResou
           media->callback_bytes+=buf.callback_bytes;
           if(buf.callback_max>media->callback_max) media->callback_max=buf.callback_max;
       }
+      if(media && media->range) {
+          curl_off_t first=0;
+          if(curl_easy_getinfo(curl,CURLINFO_STARTTRANSFER_TIME_T,&first)==CURLE_OK && first>0)
+              media->first_byte_ms=(uint64_t)first/1000;
+      }
       if(media && (media->write || media->range)) {
           long connects=0;
           if(curl_easy_getinfo(curl,CURLINFO_NUM_CONNECTS,&connects)==CURLE_OK)
@@ -840,10 +846,14 @@ static int part_window_fill(PlexPartReader *reader,PartWindow *window,PartWindow
     size_t length=0;
     ++reader->reads;
     const uint64_t began=media_millis();
+    if(reader->stats)
+        __atomic_store_n(&reader->stats->range_busy_since_ms,(unsigned)began,__ATOMIC_RELEASE);
     reader->error=pms_request(&reader->account,&reader->server->connection,
         reader->server->identifier,NULL,media_token(reader->server,reader->scheme),
         window->data,sizeof window->data,
         &length,NULL,&transfer,NULL,NULL);
+    if(reader->stats)
+        __atomic_store_n(&reader->stats->range_busy_since_ms,0,__ATOMIC_RELEASE);
     publish_socket_stats(reader->stats,&reader->connection);
     if(reader->stats) {
         __atomic_add_fetch(&reader->stats->callback_count,transfer.callback_count,__ATOMIC_RELAXED);
@@ -867,12 +877,16 @@ static int part_window_fill(PlexPartReader *reader,PartWindow *window,PartWindow
     if(reader->stats) {
         const uint64_t end=media_millis();
         reader->payload+=length;
+        __atomic_add_fetch(&reader->stats->payload_bytes_total,(uint64_t)length,__ATOMIC_RELAXED);
         const uint64_t elapsed=end-reader->opening_at;
         __atomic_store_n(&reader->stats->payload_kbps,elapsed?(unsigned)(reader->payload*8/elapsed):0,__ATOMIC_RELAXED);
         __atomic_store_n(&reader->stats->request_gap_ms,reader->previous_end?(unsigned)(began-reader->previous_end):0,__ATOMIC_RELAXED);
         __atomic_store_n(&reader->stats->new_connections,transfer.new_connections,__ATOMIC_RELAXED);
         reader->previous_end=end;
-        __atomic_store_n(&reader->stats->range_last_ms,(unsigned)(media_millis()-began),__ATOMIC_RELAXED);
+        __atomic_store_n(&reader->stats->range_last_ms,(unsigned)(end-began),__ATOMIC_RELAXED);
+        __atomic_store_n(&reader->stats->first_body_ms,(unsigned)transfer.first_byte_ms,__ATOMIC_RELAXED);
+        if(!reader->opening && span==PART_BLOCK)
+            __atomic_add_fetch(&reader->stats->range_sparse_requests,1,__ATOMIC_RELAXED);
         __atomic_store_n(&reader->stats->range_last_bytes,(unsigned)length,__ATOMIC_RELAXED);
         __atomic_store_n(&reader->stats->range_requests,(unsigned)reader->reads,__ATOMIC_RELEASE);
     }
@@ -910,6 +924,13 @@ PlexDiscoveryIO plex_part_open(const PlexLibraryServer *server,const char *ca,vo
         magnolia_play_event(MAG_RANGE_CACHE,-1,PART_WINDOWS,0);
         return PLEX_DISC_IO_SETUP;
     }
+    if(stats) {
+        __atomic_store_n(&stats->range_target,PART_FORWARD,__ATOMIC_RELAXED);
+        __atomic_store_n(&stats->range_capacity,PART_WINDOWS*PART_WINDOW,__ATOMIC_RELEASE);
+    }
+#ifdef __PPU__
+    playback_memory_sample(PLAY_MEMORY_RANGE);
+#endif
     reader->account=account;
     reader->server=server;
     reader->stats=stats;
@@ -939,8 +960,9 @@ uint64_t plex_part_wait_us(const PlexPartReader *reader) { return reader->read_w
 
 static void record_read_wait(PlexPartReader *reader,uint64_t began) {
     reader->read_wait_us+=plex_media_micros()-began;
-    if(reader->stats) __atomic_store_n(&reader->stats->read_wait_ms,
-        (unsigned)(reader->read_wait_us/1000),__ATOMIC_RELAXED);
+    if(reader->stats) {
+        __atomic_store_n(&reader->stats->read_wait_ms,(unsigned)(reader->read_wait_us/1000),__ATOMIC_RELAXED);
+    }
 }
 
 int plex_part_read(void *context,uint64_t position,uint8_t *out,int count) {
@@ -979,7 +1001,10 @@ int plex_part_read(void *context,uint64_t position,uint8_t *out,int count) {
 PlexDiscoveryIO plex_part_started(PlexPartReader *reader,uint64_t cursor) {
     reader->prefill_deadline=media_millis()+PART_PREFILL_TIMEOUT_MS;
     reader->opening=0;
-    if(reader->stats) __atomic_store_n(&reader->stats->range_failed,0,__ATOMIC_RELEASE);
+    if(reader->stats) {
+        __atomic_store_n(&reader->stats->range_position,cursor,__ATOMIC_RELAXED);
+        __atomic_store_n(&reader->stats->range_failed,0,__ATOMIC_RELEASE);
+    }
     if(!plex_range_cache_start(&reader->cache,cursor,reader->size,reader->account.cancelled,
         reader->stats?&reader->stats->range_coverage:NULL,
         reader->stats?&reader->stats->range_failed:NULL,fetch_window,reader))
@@ -990,8 +1015,10 @@ PlexDiscoveryIO plex_part_started(PlexPartReader *reader,uint64_t cursor) {
 
 void plex_part_position(PlexPartReader *reader,uint64_t cursor) {
     plex_range_cache_position(&reader->cache,cursor);
-    if(reader->stats) __atomic_store_n(&reader->stats->read_wait_ms,
-        (unsigned)(reader->read_wait_us/1000),__ATOMIC_RELAXED);
+    if(reader->stats) {
+        __atomic_store_n(&reader->stats->range_position,cursor,__ATOMIC_RELAXED);
+        __atomic_store_n(&reader->stats->read_wait_ms,(unsigned)(reader->read_wait_us/1000),__ATOMIC_RELAXED);
+    }
 }
 
 PlexDiscoveryIO plex_part_error(PlexPartReader *reader) {
@@ -1010,6 +1037,7 @@ void plex_part_close(PlexPartReader *reader) {
     magnolia_play_event(MAG_RANGE_CLOSE,(int)(media_millis()-began),
         reader->account.cancelled && __atomic_load_n(reader->account.cancelled,__ATOMIC_ACQUIRE),
         (int)(reader->read_wait_us/1000));
+    if(reader->stats) __atomic_store_n(&reader->stats->range_capacity,0,__ATOMIC_RELEASE);
     free(reader);
 }
 

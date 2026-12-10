@@ -126,7 +126,7 @@ static Record read_settings(const char *path,PlexSettings &settings,int *error=n
     if(size>2 || delay<-limit || delay>limit || language>=PLEX_SUBTITLE_LANGUAGES ||
        safe_area>PLEX_SAFE_AREA_STEPS) return Record::Invalid;
     const bool saved_bit=(flags&1)!=0;
-    settings={version==1?!saved_bit:saved_bit,bool(flags&2),bool(flags&4),bool(flags&8),
+    settings={version==1?!saved_bit:saved_bit,bool(flags&2),bool(flags&12),
               !(flags&16),size,delay,language,safe_area};
     settings.bitstream=audio&1;
     settings.optical=audio&2;
@@ -167,7 +167,7 @@ bool plex_settings_write(const char *dir,const PlexSettings &settings,PlexSettin
     if(prior==Record::Unreadable) return fail("read previous",rc);
     const bool extended=settings.subtitle_delay<-20 || settings.subtitle_delay>20;
     const unsigned flags=unsigned(settings.auto_24hz) | (unsigned(settings.stereo)<<1) |
-        (unsigned(settings.stats)<<2) | (unsigned(settings.advanced)<<3) |
+        (unsigned(settings.stats)<<2) |
         (unsigned(!settings.library_cache)<<4) | (unsigned(settings.subtitle_size)<<5) |
         (unsigned(settings.subtitle_delay+(extended?SUBTITLE_MAX_STEPS:20))<<7) |
         (unsigned(settings.subtitle_language)<<(extended?15:13)) |

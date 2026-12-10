@@ -20,7 +20,7 @@
 //  Two compile/runtime switches, deliberately separate:
 //    ENABLE_PLAYER_STATS (build_config.h) — compile-time.  0 turns every hook
 //      below into an inline no-op and drops the sample storage entirely.
-//    statsovl_enabled()  (statsovl.h)     — runtime.  Controls DISPLAY only;
+//    statsovl_shown()    (statsovl.h)     — runtime.  Controls DISPLAY only;
 //      counters keep updating so the overlay is warm when switched on.
 //
 //  THREADING.  on_vblank runs in RSX interrupt context, on_frame_shown on the
@@ -68,16 +68,10 @@ struct PlayerStats {
     float rsx_fifo_busy_pct;
 
     // ---- main memory ----------------------------------------------------
-    // LV2's view of the process's main-memory budget (meminfo.h, syscall
-    // 352) — the pool malloc grows into, so it is what decides whether
-    // jbuf_alloc / vdec_open can get their buffers.  All three are 0 if the
-    // syscall failed.  RSX local memory (VRAM) is deliberately absent:
-    // PSL1GHT's rsx/mm.h exposes only rsxMalloc/rsxMemalign/rsxFree with no
-    // heap-stat query, so a live VRAM figure is not obtainable — same call as
-    // rsx_fifo_busy_pct, report what exists rather than invent a number.
-    u32   ram_total_kb;      // process container size
-    u32   ram_avail_kb;      // free right now
-    u32   ram_min_avail_kb;  // lowest free seen while frames were presenting
+    // LV2 user-memory availability excludes RSX memory and cannot describe
+    // libc heap fragmentation or the largest aligned allocatable block.
+    u32   ram_avail_kb;      // latest LV2 user-memory sample, UINT32_MAX if unavailable
+    u32   ram_min_avail_kb;  // lowest valid sample since playback was requested
 
     // ---- audio ---------------------------------------------------------
     float pcm_ring_pct;     // decoder PCM ring fill (upstream of the DMA ring)
@@ -116,6 +110,7 @@ void player_stats_on_video_submit(bool accepted);
 void player_stats_on_video_decoded(void);
 void player_stats_on_video_drop(void);
 void player_stats_on_plex_rebuffer(void);
+void player_stats_range_position(u64 cursor,u64 media_ms,bool playing);
 void player_stats_sample_audio_output(void);
 // pcm_avail_pairs: decoder ring occupancy (adec_pcm_available()).
 // dma_ahead/dma_total: hardware DMA ring blocks queued ahead of the read
@@ -148,6 +143,7 @@ static inline void player_stats_on_video_submit(bool) {}
 static inline void player_stats_on_video_decoded(void) {}
 static inline void player_stats_on_video_drop(void) {}
 static inline void player_stats_on_plex_rebuffer(void) {}
+static inline void player_stats_range_position(u64,u64,bool) {}
 static inline void player_stats_sample_audio_output(void) {}
 static inline void player_stats_on_audio_write(int, int, int, bool) {}
 static inline void player_stats_on_audio_levels(const int *, int) {}

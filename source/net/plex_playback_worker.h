@@ -12,6 +12,9 @@ void plex_play_timeline(PlexTimelineState state,unsigned position_ms);
 bool plex_play_terminated();
 const char *plex_play_termination_text();
 void plex_play_cancel();
+void plex_play_stats_begin(); // UI thread, before the first transport of a movie
+void plex_play_mark_presenting();
+unsigned plex_play_session_underruns();
 bool plex_play_active();
 uint64_t plex_play_range_coverage();
 bool plex_play_ready();

@@ -6,15 +6,14 @@ struct PlexSettings {
     bool auto_24hz;
     bool stereo;
     bool stats;
-    bool advanced;
     bool library_cache;
     int subtitle_size, subtitle_delay, subtitle_language;
     int safe_area_steps;
     bool bitstream=false, optical=false, encode=false, dts_encoder=false;
 
-    constexpr PlexSettings(bool hz=false,bool s=false,bool show=false,bool details=false,
+    constexpr PlexSettings(bool hz=false,bool s=false,bool show=false,
                            bool cache=true,int size=1,int delay=0,int language=0,int safe=-1)
-        : auto_24hz(hz),stereo(s),stats(show),advanced(details),library_cache(cache),
+        : auto_24hz(hz),stereo(s),stats(show),library_cache(cache),
           subtitle_size(size),subtitle_delay(delay),subtitle_language(language),safe_area_steps(safe) {}
 };
 enum { PLEX_SUBTITLE_LANGUAGES=16, PLEX_SAFE_AREA_STEPS=16 };

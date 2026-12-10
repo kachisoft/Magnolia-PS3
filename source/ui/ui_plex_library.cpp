@@ -11,6 +11,8 @@
 #include "plex_playback_worker.h"
 #include "plex_player.h"
 #include "plex_settings.h"
+#include "statsovl.h"
+#include "meminfo.h"
 #include "plex_art_cache.h"
 #include "ui.h"
 #include "ui_visuals.h"
@@ -72,6 +74,13 @@ static bool play_start_paused;
 static bool play_https_only;
 static bool play_pcm_only, play_skip_core;
 static bool play_transition;
+static bool playback_stats_session;
+static void finish_playback_stats() {
+    if(!playback_stats_session) return;
+    playback_memory_sample(PLAY_MEMORY_LIBRARY);
+    statsovl_session_end();
+    playback_stats_session=false;
+}
 static bool play_http_consent_pending;
 static PlexArtKey http_consent_key,bitrate_mode_key;
 static PlexBitrateMode bitrate_mode,bitrate_mode_draft;
@@ -558,13 +567,7 @@ static void settings_controls() {
         if(settings_draft.bitstream) settings_draft.optical=!settings_draft.optical;
         else settings_draft.stereo=!settings_draft.stereo;
         break;
-    case 3: {
-        const int mode=settings_draft.advanced?2:settings_draft.stats?1:0;
-        const int next=(mode+change+3)%3;
-        settings_draft.stats=next!=0;
-        settings_draft.advanced=next==2;
-        break;
-    }
+    case 3: settings_draft.stats=!settings_draft.stats; break;
     case 4: settings_draft.encode=!settings_draft.encode; break;
     case 5: settings_draft.dts_encoder=!settings_draft.dts_encoder; break;
     case 6:
@@ -705,6 +708,7 @@ static void select_part_audio(View &v,int track) {
 
 static bool playback_tick(bool input,const PlexLibraryResult *result) {
     if(!play_requested && !plex_play_active()) {
+        if(!play_after_audio) finish_playback_stats();
         resumed_hls_budget=0;
         return false;
     }
@@ -864,6 +868,12 @@ static bool playback_tick(bool input,const PlexLibraryResult *result) {
             }
             if(!plex_plan_seek(&https,play_offset_ms-https.part_start_ms,https.part_duration_ms)) https={};
         }
+        if(!playback_stats_session) {
+            playback_memory_begin();
+            plex_play_stats_begin();
+            statsovl_session_begin(plex_settings.stats);
+            playback_stats_session=true;
+        }
         const uint64_t carried_budget=resumed_hls_budget;
         resumed_hls_budget=0;
         if(!item || !plex_plan_seek(&plan,play_offset_ms-plan.part_start_ms,plan.part_duration_ms) ||
@@ -955,6 +965,7 @@ static bool playback_tick(bool input,const PlexLibraryResult *result) {
         plex_play_cancel();
     }
     if(plex_play_reap()) {
+        playback_memory_sample(PLAY_MEMORY_REOPEN);
         home_loaded[0]=false;
         home_refresh[0]=true;
         playback_diag=plex_play_diagnostic();
@@ -1025,6 +1036,7 @@ static bool playback_tick(bool input,const PlexLibraryResult *result) {
             play_error=PLEX_DISC_IO_OK;
             playback_diag={};
         } else {
+            finish_playback_stats();
             free(play_subtitle);
             play_subtitle=nullptr;
         }
@@ -1761,11 +1773,13 @@ static Box track_picker_panel(int column) {
     return {text_x(left),text_y(17),text_x(right)-text_x(left),text_y(85)-text_y(17)};
 }
 
+bool ui_plex_library_video_loading() {
+    return nav.depth && !play_http_consent_pending && !subtitle_unavailable &&
+        (play_transition ? (play_requested || plex_play_active() || play_after_audio) : play_requested);
+}
+
 void ui_plex_library_gpu() {
-    if(!nav.depth) return;
-    if(!play_http_consent_pending && play_transition &&
-       (play_requested || plex_play_active() || play_after_audio) && !subtitle_unavailable)
-        return; // the CPU pass draws the playback transition
+    if(!nav.depth || ui_plex_library_video_loading()) return;
     if(play_http_consent_pending || storage_open || subtitle_search!=SubtitleSearch::Closed) {
         const int top=text_y(play_http_consent_pending?15:5);
         velvet_panel_gpu(text_x(5),top,sw()*90/100,text_y(91)-top,UIS_H(10));
@@ -2232,10 +2246,11 @@ void ui_plex_library_draw() {
         footer("{X} Allow HTTP   {O} Use HTTPS");
         return;
     }
-    if(play_transition && (play_requested || plex_play_active() || play_after_audio) &&
-       !subtitle_unavailable) {
-        drawRect(0,0,display_width,display_height,Velvet::background);
-        text(text_x(8),text_y(78),sw()*84/100,playback_preparing_label(),22,Velvet::text);
+    if(ui_plex_library_video_loading()) {
+        if(play_transition)
+            text(text_x(8),text_y(78),sw()*84/100,playback_preparing_label(),22,Velvet::text);
+        else
+            text(text_x(40),text_y(88),sw()*55/100-6,playback_preparing_label(),19,Velvet::focus);
         if(!play_after_audio) footer("{O} Cancel");
         return;
     }
@@ -2311,7 +2326,7 @@ void ui_plex_library_draw() {
         }
         drawRect(left,layout.y(27),right-left,1,Velvet::border);
         const char *names[]={"Audio Bitstream","Auto Frame Rate Switching",
-            settings_draft.bitstream?"Audio Output":"PCM Channels","Playback Statistics",
+            settings_draft.bitstream?"Audio Output":"PCM Channels","Player Stats",
             "Encode unsupported formats","Encoder Format","Bitrate Mode","Subtitle Size","Subtitle Delay","Subtitle Search Language",
             "Screen Safe Area","Cache and library controls","Change Server","Sign Out","About Magnolia"};
         const char *sizes[]={"Small","Medium","Large"};
@@ -2322,7 +2337,7 @@ void ui_plex_library_draw() {
         snprintf(safe_area,sizeof safe_area,"%.1f%%",inset*100);
         const char *values[]={settings_draft.bitstream?"On":"Off",settings_draft.auto_24hz?"On":"Off",
             settings_draft.bitstream?(settings_draft.optical?"Optical":"HDMI"):(settings_draft.stereo?"Stereo":"Auto"),
-            settings_draft.advanced?"Advanced":settings_draft.stats?"Basic":"Off",
+            settings_draft.stats?"On":"Off",
             settings_draft.encode?"On":"Off",settings_draft.dts_encoder?"DTS":"Dolby Digital",bitrate_mode_draft==PLEX_BITRATE_LOW?"Low":
                 bitrate_mode_draft==PLEX_BITRATE_UNLIMITED?"Unlimited":"Standard",
             sizes[settings_draft.subtitle_size],delay,plex_subtitle_languages[settings_draft.subtitle_language],
@@ -2352,7 +2367,7 @@ void ui_plex_library_draw() {
             "Send compatible compressed audio to your receiver.",
             "Match the display refresh rate to the video when supported.",
             "Choose HDMI or Optical for bitstream, or how PCM channels are output.",
-            "Choose the amount of playback information shown on screen.",
+            "Show Player Stats at playback start. SELECT toggles them during playback.",
             "Encode eligible multichannel audio for an optical receiver.",
             "Choose the compressed format used for optical encoding.",
             bitrate_mode_draft==PLEX_BITRATE_LOW?"Optimized for slower connections.":

@@ -314,9 +314,10 @@ void ui_startup_run(void) {
         const bool flip_ready=!presented || waitflip_timeout(250000);
         ui_plex_library_present_artwork(flip_ready);
         if(flip_ready) {
-            clearScreen(XMB_BG);
-            if(storage_ok) wave_draw();
             const bool library_visible=ui_plex_library_visible();
+            const bool video_loading=library_visible && ui_plex_library_video_loading();
+            clearScreen(video_loading?0:XMB_BG);
+            if(storage_ok && !video_loading) wave_draw();
             const bool library_busy=server_screen && ui_plex_library_busy();
             if(library_visible) ui_plex_library_gpu();
             else if(server_screen) {

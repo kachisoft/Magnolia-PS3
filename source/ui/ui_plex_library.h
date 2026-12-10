@@ -10,3 +10,5 @@ void ui_plex_library_tick(bool input);
 void ui_plex_library_present_artwork(bool frame_ready);
 void ui_plex_library_gpu();
 void ui_plex_library_draw();
+
+bool ui_plex_library_video_loading();

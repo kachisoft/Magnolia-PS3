@@ -27,6 +27,8 @@ typedef struct {
     uint64_t range_coverage; /* target bytes in high word, validated unread bytes in low word */
     unsigned range_failed;
     uint64_t hls_fill_deadline; /* Owned by the synchronous HLS transfer and its sink. */
+    unsigned range_capacity, range_target, range_sparse_requests, range_busy_since_ms;
+    uint64_t range_position;
 } PlexTransportStats; /* Published by the transfer thread using atomic stores. */
 uint64_t plex_media_micros(void);
 int plex_media_http_available(const PlexLibraryServer *server);

@@ -389,6 +389,43 @@ static void unlimited_bitrate(void) {
     assert(plex_choose_media_plan(&v,1,1080,0,PLEX_MEDIA_HTTP,99).http_video_target_kbps==10000);
 }
 
+static void policy_labels(void) {
+    const char *const range[]={"HTTP / 16 Mb/s total max",
+        "HTTP / 4 Mb/s video, 16 Mb/s total max","HTTP / No bitrate cap"};
+    const char *const hls[]={"HTTP / 10 Mb/s video target","HTTP / 4 Mb/s video target","HTTP / No bitrate cap"};
+    PlexVersion version={.width=1280,.height=720,.fps100=2400,.channels=2,.bitrate=3500,
+        .video_bitrate=3000,.part_count=1,.video="h264",.audio="aac",.container="mkv",
+        .part="/library/parts/1/file.mkv"};
+    for(int mode=PLEX_BITRATE_STANDARD;mode<=PLEX_BITRATE_UNLIMITED;++mode) {
+        char label[80];
+        PlexPlayPlan plan=plex_choose_media_plan(&version,1,1080,0,PLEX_MEDIA_HTTP,mode);
+        assert(plan.original_audio);
+        plan.range_transport=1;
+        plex_plan_policy_label(plan.media_scheme,plex_plan_media_ceiling(&plan),
+            plex_plan_video_target(&plan),plan.range_transport,label,sizeof label);
+        assert(!strcmp(label,range[mode]));
+        plan.range_transport=0;
+        plex_plan_policy_label(plan.media_scheme,plex_plan_media_ceiling(&plan),
+            plex_plan_video_target(&plan),plan.range_transport,label,sizeof label);
+        assert(!strcmp(label,hls[mode]));
+        plan=plex_choose_media_plan(&version,1,1080,0,PLEX_MEDIA_HTTPS,mode);
+        plex_plan_policy_label(plan.media_scheme,plex_plan_media_ceiling(&plan),
+            plex_plan_video_target(&plan),0,label,sizeof label);
+        assert(!strcmp(label,"HTTPS / 5 Mb/s total max"));
+    }
+    strcpy(version.video,"hevc");
+    const PlexPlayPlan plan=plex_choose_media_plan(&version,1,1080,0,PLEX_MEDIA_HTTPS,PLEX_BITRATE_UNLIMITED);
+    assert(plan.mode==PLEX_PLAN_VIDEO && plan.kbps>0);
+    char label[80], expected[80], path[600], param[48];
+    plex_plan_policy_label(plan.media_scheme,plex_plan_media_ceiling(&plan),
+        plex_plan_video_target(&plan),0,label,sizeof label);
+    snprintf(expected,sizeof expected,"HTTPS / 5 Mb/s total max, %g Mb/s video target",plan.kbps/1000.0);
+    assert(!strcmp(label,expected));
+    assert(plex_plan_request(&plan,1,"00001111222233334444555566667777",PLEX_STAGE_START,path,sizeof path));
+    snprintf(param,sizeof param,"&videoBitrate=%d",plex_plan_video_target(&plan));
+    assert(strstr(path,param));
+}
+
 static void resume_and_play_again(void) {
     const int duration=2626000, saved=2400000;
     assert(plex_playback_start_ms(saved,duration,0)==saved);
@@ -413,6 +450,7 @@ int main(void) {
     resume_and_play_again();
     http_range_ceiling();
     unlimited_bitrate();
+    policy_labels();
     hls_lossless_copy_decision();
     targeted_hls_requests();
     low_bitrate_policy();

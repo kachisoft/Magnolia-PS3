@@ -20,7 +20,7 @@
 #include "adec_dts.h"    // adec_dts_saw_extension() — "dts" vs "dts-hd" tag
 #include "adec_eac3.h"
 #include "plex_playback_worker.h"
-#include "plex_settings.h"
+#include "core/plex_playback_diag.h"
 #include "player_internal.h"
 #include "video.h"
 #include "ts_demux.h"
@@ -74,14 +74,9 @@
 // be readable, and a recompose costs a full text layout pass.
 #define STAT_REFRESH_US 250000ULL
 
-// Overlay panel geometry (main-RAM compose + RSX texture, both this size).
-// OVL_W must be a multiple of 16: bind_texture() sets pitch = width * 4 and
-// RSX linear textures need a 64-byte-aligned pitch.  384*4 = 1536 = 64*24.
-// The HUD never has to think about this because it is display-width sized
-// (1280/1920, both already aligned); a small panel does.
-// Height covers a header + 12 stat lines (last baseline at y=225) plus a
-// bottom margin matching the top pad.  Only the WIDTH has an alignment rule.
-#define OVL_W 384
+// Two columns keep the full panel inside CRT safe areas at a readable scale.
+// Linear RSX texture pitch must remain a multiple of 64 bytes.
+#define OVL_W 576
 #define OVL_H 288
 
 // =========================================================================
@@ -118,13 +113,8 @@ static u32 s_hist[STAT_BINS];
 static int s_win_head  = 0;
 static int s_win_count = 0;
 
-// Main memory, sampled on the display thread (see on_frame_shown).
-#define RAM_SAMPLE_US 500000ULL
-#define RAM_LOW_KB    (20 * 1024)   // below this the free figure turns accent
-static u32 s_ram_total_kb = 0;
-static u32 s_ram_avail_kb = 0;
-static u32 s_ram_min_kb   = 0xFFFFFFFFu;
-static u64 s_ram_next_us  = 0;
+static constexpr unsigned RAM_LOW_KIB=20*1024;
+static PlexRangeRate range_rate;
 
 // Audio thread.
 static volatile u32 s_audio_blocks  = 0;
@@ -181,9 +171,7 @@ void player_stats_reset(void) {
     s_pcm_avail = s_dma_ahead = s_dma_total = 0;
     for (int i = 0; i < 8; i++) s_ch_peak[i] = 0;
     s_ch_count = 0;
-    s_ram_total_kb = s_ram_avail_kb = 0;
-    s_ram_min_kb = 0xFFFFFFFFu;
-    s_ram_next_us = 0;
+    range_rate={};
     s_ovl_next_us = 0;
 
     s_vb_nominal_us = (u64)timing_vblank_period_us();
@@ -196,6 +184,9 @@ void player_stats_on_video_submit(bool accepted) {
 void player_stats_on_video_decoded() { __atomic_add_fetch(&video_decoded,1,__ATOMIC_RELAXED); }
 void player_stats_on_video_drop() { __atomic_add_fetch(&video_dropped,1,__ATOMIC_RELAXED); }
 void player_stats_on_plex_rebuffer() { ++plex_rebuffers; }
+void player_stats_range_position(u64 cursor,u64 media_ms,bool playing) {
+    range_rate.sample(cursor,media_ms,playing);
+}
 
 void player_stats_sample_audio_output(void) {
     const auto o=audio_out_observe_primary();
@@ -285,25 +276,6 @@ void player_stats_on_frame_shown(void) {
 
     s_ft_last_us = now;
     s_frames_shown++;
-
-    // Main-memory sample, throttled to ~2Hz.  meminfo_get() is an LV2 syscall
-    // (352), so it must NOT go anywhere near the vblank handler; the display
-    // thread is fine, and the codebase already calls it from log lines.
-    // Sampled HERE rather than in player_stats_get() so the low-water mark
-    // keeps tracking while the overlay is switched off — memory pressure on
-    // the 1080p path is worth catching whether or not anyone is looking.
-    // Note this only covers steady-state playback: no frames present during
-    // vdec_open's big transient alloc, so that dip belongs to vdec.cpp's own
-    // meminfo log line, not to this figure.
-    if (now >= s_ram_next_us) {
-        s_ram_next_us = now + RAM_SAMPLE_US;
-        u32 total = 0, avail = 0;
-        if (meminfo_get(&total, &avail)) {
-            s_ram_total_kb = total / 1024;
-            s_ram_avail_kb = avail / 1024;
-            if (s_ram_avail_kb < s_ram_min_kb) s_ram_min_kb = s_ram_avail_kb;
-        }
-    }
 
     // Keep the handler's nominal period current.  timing_init() only learns
     // the real display refresh once fps detection runs, which is AFTER
@@ -419,9 +391,7 @@ void player_stats_get(PlayerStats *out) {
             n ? (100.0f * (float)s_fifo_busy / (float)n) : -1.0f;
     }
 
-    out->ram_total_kb     = s_ram_total_kb;
-    out->ram_avail_kb     = s_ram_avail_kb;
-    out->ram_min_avail_kb = (s_ram_min_kb == 0xFFFFFFFFu) ? 0 : s_ram_min_kb;
+    playback_memory_read(&out->ram_avail_kb,&out->ram_min_avail_kb);
 
     out->audio_blocks  = s_audio_blocks;
     out->audio_starves = s_audio_starves;
@@ -471,293 +441,213 @@ static void ovl_dim(int rx, int ry, int rw, int rh, u8 alpha) {
     }
 }
 
-#define ST_PAD    12
-#define ST_LINE   19
-#define ST_PX   14.0f
-#define ST_HDR  15.0f
+static constexpr int ST_PAD=10, ST_LINE=15;
+static constexpr float ST_PX=13.0f;
 
-// One "label: value" line.  Label in faint ink at the left margin, value in
-// the given colour at a fixed column so the numbers stay in a straight edge.
-// Peak in 1/32768 units -> integer dBFS, floored at -99 for "silent".
-// Integer result keeps the overlay line short enough to read at TV distance.
-static int peak_db(u32 pk) {
-    if (pk == 0) return -99;
-    float d = 20.0f * log10f((float)pk / 32768.0f);
-    if (d < -99.0f) d = -99.0f;
-    if (d >   0.0f) d =   0.0f;
-    return (int)(d - 0.5f);
+static int peak_db(u32 peak) {
+    return peak ? (int)fmaxf(-99.0f,20.0f*log10f(peak/32768.0f)) : -99;
 }
 
-static void stat_line(int y, const char *label, const char *value, u32 color) {
-    constexpr int value_x=ST_PAD+112;
-    const int available=OVL_W-ST_PAD-value_x-4;
-    const int width=ttf_text_width(value,ST_PX);
-    const int label_room=value_x-ST_PAD-8;
-    const int label_width=ttf_text_width(label,ST_PX);
-    drawTTF((u32)ST_PAD,(u32)y,label,
-        label_width>label_room?ST_PX*label_room/label_width:ST_PX,XMB_TEXT_FAINT);
-    drawTTF((u32)value_x,(u32)y,value,width>available?ST_PX*available/width:ST_PX,color);
+static void stat_line(int x,int y,int room,const char *label,const char *value,u32 color) {
+    constexpr int value_offset=70;
+    const int label_width=ttf_text_width(label,ST_PX), width=ttf_text_width(value,ST_PX);
+    const int value_room=room-value_offset;
+    drawTTF(x,y,label,label_width>value_offset-6?ST_PX*(value_offset-6)/label_width:ST_PX,XMB_TEXT_FAINT);
+    drawTTF(x+value_offset,y,value,width>value_room?ST_PX*value_room/width:ST_PX,color);
 }
 
 static void stats_compose(const PlayerStats *s) {
     cpu_rt_begin(s_ovl_stage, OVL_W, OVL_H);
+    ovl_dim(0,0,OVL_W,OVL_H,190);
+    drawRect(0,0,OVL_W,1,XMB_HAIRLINE);
+    drawRect(0,OVL_H-1,OVL_W,1,XMB_HAIRLINE);
+    drawRect(0,0,1,OVL_H,XMB_HAIRLINE);
+    drawRect(OVL_W-1,0,1,OVL_H,XMB_HAIRLINE);
+    drawRect(0,0,3,OVL_H,XMB_ACCENT);
 
-    // Covers every pixel, so it doubles as the wipe of the previous compose —
-    // no separate memset needed (unlike the HUD, which only dirties bands of
-    // a display-sized buffer and has to track spans).
-    ovl_dim(0, 0, OVL_W, OVL_H, 190);
-    drawRect(0, 0, OVL_W, 1, XMB_HAIRLINE);
-    drawRect(0, OVL_H - 1, OVL_W, 1, XMB_HAIRLINE);
-    drawRect(0, 0, 1, OVL_H, XMB_HAIRLINE);
-    drawRect(OVL_W - 1, 0, 1, OVL_H, XMB_HAIRLINE);
-    drawRect(0, 0, 3, OVL_H, XMB_ACCENT);
-
-    int y = ST_PAD;
-    drawTTF(ST_PAD, (u32)y, "PLAYER STATS", ST_HDR, XMB_WHITE, true);
-    y += ST_LINE + 4;
-
-    char v[96];
-
-    if(plex_play_active() && plex_settings.advanced) {
-        constexpr int line_step=15;
-        const auto metrics=plex_play_stats();
-        const auto &net=metrics.transport;
-        const u64 now=timing_get_us(), span=last_input_sample?now-last_input_sample:0;
-        u64 busy=0;
-        adec_decode_stats(&busy,nullptr);
-        const unsigned late=__atomic_load_n(&video_dropped,__ATOMIC_RELAXED);
-        if(!last_input_sample || span>=1000000) {
-            if(span) {
-                input_mbps=(double)(metrics.read_bytes-last_input_bytes)*8/span;
-                audio_cpu=(double)(busy-last_decode_busy)*100/span;
-                delta_blocked=(unsigned)((metrics.blocked_ms-last_blocked)*1000000ULL/span);
-                delta_empty=(unsigned)((metrics.underruns-last_empty)*1000000ULL/span);
-                delta_starves=(unsigned)((s->audio_starves-last_starves)*1000000ULL/span);
-                delta_late=(unsigned)((late-last_late)*1000000ULL/span);
-            }
-            last_input_bytes=metrics.read_bytes;
-            last_decode_busy=busy;
-            last_input_sample=now;
-            last_blocked=metrics.blocked_ms;
-            last_empty=metrics.underruns;
-            last_starves=s->audio_starves;
-            last_late=late;
+    const auto metrics=plex_play_stats();
+    const auto &net=metrics.transport;
+    const u64 now=timing_get_us(), span=last_input_sample?now-last_input_sample:0;
+    u64 busy=0;
+    adec_decode_stats(&busy,nullptr);
+    const unsigned late=__atomic_load_n(&video_dropped,__ATOMIC_RELAXED);
+    if(!last_input_sample || span>=1000000) {
+        if(span) {
+            input_mbps=(double)(metrics.read_bytes-last_input_bytes)*8/span;
+            audio_cpu=(double)(busy-last_decode_busy)*100/span;
+            delta_blocked=(unsigned)((metrics.blocked_ms-last_blocked)*1000000ULL/span);
+            delta_empty=(unsigned)((metrics.underruns-last_empty)*1000000ULL/span);
+            delta_starves=(unsigned)((s->audio_starves-last_starves)*1000000ULL/span);
+            delta_late=(unsigned)((late-last_late)*1000000ULL/span);
         }
-        PesStats video{},audio{};
-        ts_pes_stats(&video,&audio);
-        int packets;
-        unsigned pcr_breaks;
-        decode_ring_snapshot(&packets,&pcr_breaks);
-        const char *wire=metrics.media_scheme==PLEX_MEDIA_HTTP?"HTTP":"HTTPS";
-        const char *route=metrics.range?"Ranges":"HLS";
-        snprintf(v,sizeof v,"%s / %s",plex_plan_label(metrics.mode),route);
-        stat_line(y,"mode",v,XMB_TEXT); y+=line_step;
-        if(metrics.media_ceiling_kbps && metrics.video_target_kbps)
-            snprintf(v,sizeof v,"%s / %g total, %g video Mb/s",wire,
-                metrics.media_ceiling_kbps/1000.0,metrics.video_target_kbps/1000.0);
-        else if(metrics.media_ceiling_kbps)
-            snprintf(v,sizeof v,"%s / %g Mb/s total max",wire,metrics.media_ceiling_kbps/1000.0);
-        else if(metrics.video_target_kbps)
-            snprintf(v,sizeof v,"%s / %.1f Mb/s video %s",wire,metrics.video_target_kbps/1000.0,
-                metrics.range?"limit":"target");
-        else snprintf(v,sizeof v,"%s / No bitrate cap",wire);
-        stat_line(y,"Media transport",v,XMB_TEXT); y+=line_step;
-        if(metrics.range && net.range_requests) {
-            snprintf(v,sizeof v,"%u KiB / %u ms = %.2f Mb/s",net.range_last_bytes/1024,net.range_last_ms,
-                net.range_last_ms?net.range_last_bytes*0.008/net.range_last_ms:0);
-            stat_line(y,"range",v,XMB_TEXT_DIM); y+=line_step;
-            snprintf(v,sizeof v,"%.2f Mb/s avg  gap %u ms  new conn %u",net.payload_kbps/1000.0,net.request_gap_ms,net.new_connections);
-            stat_line(y,"delivery",v,XMB_TEXT_DIM); y+=line_step;
-            snprintf(v,sizeof v,"read wait %us  mux %us  dispatch %ums",
-                net.read_wait_ms/1000,net.remux_ms/1000,net.dispatch_us/1000);
-            stat_line(y,"Range time",v,XMB_TEXT_DIM); y+=line_step;
-        } else if(!metrics.range) {
-        snprintf(v,sizeof v,"%u/%u  %u KiB  %.2fs  %.1f Mb/s",net.active_segment,net.segment,
-                 net.bytes/1024,net.media_ms/1000.0,net.media_ms?(double)net.bytes*0.008/net.media_ms:0);
-        stat_line(y,"HLS",v,XMB_TEXT); y+=line_step;
+        last_input_bytes=metrics.read_bytes;
+        last_decode_busy=busy;
+        last_input_sample=now;
+        last_blocked=metrics.blocked_ms;
+        last_empty=metrics.underruns;
+        last_starves=s->audio_starves;
+        last_late=late;
+    }
+
+    char v[112];
+    snprintf(v,sizeof v,"PLAYER STATS   /   %s   /   %s",plex_plan_label(metrics.mode),
+        metrics.range?"Ranges":"HLS");
+    drawTTF(ST_PAD,ST_PAD,v,15.0f,XMB_WHITE,true);
+    plex_plan_policy_label(metrics.media_scheme,metrics.media_ceiling_kbps,
+        metrics.video_target_kbps,metrics.range,v,sizeof v);
+    stat_line(ST_PAD,30,OVL_W-2*ST_PAD,"Media",v,XMB_TEXT);
+
+    constexpr int first_y=50, column=OVL_W/2-2*ST_PAD;
+    static_assert(first_y+15*ST_LINE<OVL_H,"Complete stats panel must fit");
+    int left_y=first_y,right_y=first_y;
+    auto left=[&](const char *name,u32 color=XMB_TEXT_DIM) {
+        stat_line(ST_PAD,left_y,column,name,v,color);
+        left_y+=ST_LINE;
+    };
+    auto right=[&](const char *name,u32 color=XMB_TEXT_DIM) {
+        stat_line(OVL_W/2+ST_PAD,right_y,column,name,v,color);
+        right_y+=ST_LINE;
+    };
+
+    const unsigned usable=plex_play_capacity();
+    const auto reserve=metrics.range?PlexBufferStatus::range(net.range_capacity,net.range_target,net.range_coverage):
+        PlexBufferStatus::hls(usable?PLEX_HLS_ALLOC:0,usable,metrics.buffered);
+    const double consumed_mbps=metrics.range?range_rate.mbps:
+        net.media_ms?(double)net.bytes*0.008/net.media_ms:0;
+    snprintf(v,sizeof v,"%.0f MiB allocated",reserve.capacity/1048576.0);
+    left(metrics.range?"Ranges cache":"HLS ring",XMB_TEXT);
+    snprintf(v,sizeof v,"%.1f / %.1f MiB (%u%%)",reserve.available/1048576.0,
+        reserve.target/1048576.0,reserve.percent());
+    left(metrics.range?"Forward":"Readable",XMB_TEXT);
+    if(consumed_mbps>0) {
+        snprintf(v,sizeof v,"~%.1f s at %.1f Mb/s",reserve.seconds(consumed_mbps),consumed_mbps);
+        left("Buffered est.");
+    }
+    if(metrics.range) {
+        snprintf(v,sizeof v,"%u KiB / %u ms / %.1f Mb/s",net.range_last_bytes/1024,net.range_last_ms,
+            net.range_last_ms?net.range_last_bytes*0.008/net.range_last_ms:0);
+        left("Last Range");
+        snprintf(v,sizeof v,"%.1f Mb/s avg / gap %u ms",net.payload_kbps/1000.0,net.request_gap_ms);
+        left("Delivery");
+        snprintf(v,sizeof v,"TTFB %u ms / new %u / sparse %u",net.first_body_ms,net.new_connections,net.range_sparse_requests);
+        left("Requests");
+        snprintf(v,sizeof v,"read %ums / mux %ums / dispatch %ums",net.read_wait_ms,net.remux_ms,net.dispatch_us/1000);
+        left("Range wait");
+        snprintf(v,sizeof v,"%u/%u KiB",metrics.buffered/1024,usable/1024);
+        left("Remux");
+    } else {
+        snprintf(v,sizeof v,"%u/%u / %u KiB / %.1f s",net.active_segment,net.segment,net.bytes/1024,net.media_ms/1000.0);
+        left("Last HLS");
         const unsigned unblocked=net.duration_ms>net.segment_sink_ms?net.duration_ms-net.segment_sink_ms:0;
         const unsigned useful=unblocked+net.request_gap_ms;
-        snprintf(v,sizeof v,"%.2fx  total %u  sink %u ms",useful?(double)net.media_ms/useful:0,
-                 net.duration_ms,net.segment_sink_ms);
-        stat_line(y,"delivery",v,XMB_TEXT_DIM); y+=line_step;
-        snprintf(v,sizeof v,"gap %u + body %u ms  conn %u  err %u",
-                 net.request_gap_ms,net.first_body_ms,net.new_connections,net.failures);
-        stat_line(y,"net",v,XMB_TEXT_DIM); y+=line_step;
-        }
-        snprintf(v,sizeof v,"%u KiB  empty +%u/s  read %.1f Mb/s",metrics.buffered/1024,delta_empty,input_mbps);
-        stat_line(y,metrics.range?"remux queue":"adapter",v,XMB_TEXT_DIM); y+=line_step;
-        snprintf(v,sizeof v,"%d/%d KiB  PES %u/%u  PCR %u",packets*188/1024,decode_ring_cap()*188/1024,
-                 video.trunc_count,audio.trunc_count,pcr_breaks);
-        stat_line(y,"TS",v,XMB_TEXT_DIM); y+=line_step;
-        snprintf(v,sizeof v,"%s %dch > %s %dch (%s)",metrics.source_audio,metrics.source_channels,
-            metrics.target_audio,metrics.target_channels,metrics.copy_audio?"copy":"PMS convert");
-        stat_line(y,"Delivery",v,XMB_TEXT); y+=line_step;
-        if(native_audio_raw()) snprintf(v,sizeof v,"%s / no local PCM decode",video_ts_audio_name());
-        else snprintf(v,sizeof v,"%s / %d decoded ch / CPU %.0f%%",video_ts_audio_name(),
-            adec_output_channels(),audio_cpu);
-        stat_line(y,"decode",v,XMB_TEXT_DIM); y+=line_step;
-        if(s_audio_ok) {
-            const auto codec=native_audio_output_codec();
-            const char *label=codec==PLEX_CODEC_PCM?"PCM":plex_codec_label(plex_audio_name(codec));
-            const int channels=native_audio_output_channels();
-            if(native_audio_raw() && !native_audio_clock())
-                snprintf(v,sizeof v,"%s / starting",label);
-            else if(channels) snprintf(v,sizeof v,"%s / %s %dch",native_audio_route_name(),label,channels);
-            else snprintf(v,sizeof v,"%s / %s",native_audio_route_name(),label);
-        } else snprintf(v,sizeof v,"Audio output unavailable");
-        stat_line(y,"Output",v,XMB_TEXT); y+=line_step;
-        const char *fallback=native_audio_fallback_name();
-        const unsigned native_code=native_audio_error_code();
-        if(*fallback && native_code)
-            snprintf(v,sizeof v,"%s / %s %08X",native_audio_request_name(),fallback,native_code);
-        else if(*fallback) snprintf(v,sizeof v,"%s / %s",native_audio_request_name(),fallback);
-        else snprintf(v,sizeof v,"%s",native_audio_request_name());
-        stat_line(y,"Requested",v,XMB_TEXT_DIM); y+=line_step;
-        snprintf(v,sizeof v,"%.0f%%  starve +%u/s  E-AC-3 err %u",(double)s->pcm_ring_pct,delta_starves,adec_eac3_bad_frames());
-        if(native_audio_raw())
-            snprintf(v,sizeof v,"%u audio frames queued",native_audio_ready_frames());
-        stat_line(y,native_audio_raw()?"Bitstream":"PCM",v,XMB_TEXT_DIM); y+=line_step;
-        snprintf(v,sizeof v,"%u in / %u out / %u shown",__atomic_load_n(&video_submitted,__ATOMIC_RELAXED),
-                 __atomic_load_n(&video_decoded,__ATOMIC_RELAXED),s->frames_shown);
-        stat_line(y,"VDEC",v,XMB_TEXT_DIM); y+=line_step;
-        snprintf(v,sizeof v,"Q %d/%d  late +%u/s  err %u%s",jbuf_count(),jbuf_cap(),
-                 delta_late,__atomic_load_n(&video_rejected,__ATOMIC_RELAXED),
-                 s_vdec_error?" VDEC error":"");
-        stat_line(y,"video",v,XMB_TEXT_DIM); y+=line_step;
-        snprintf(v,sizeof v,"%.1f fps  %+.1f ms A/V  %u MB free",(double)s->fps_ema,
-                 (double)s->avsync_us/1000,s->ram_avail_kb/1024);
-        stat_line(y,"timing",v,XMB_TEXT_DIM); y+=line_step;
-        snprintf(v,sizeof v,"%u holds  wait %ums/s  RX %uK (%u>%uK) E%u",
-                 plex_rebuffers,delta_blocked,net.recv_requested_kib,
-                 net.recv_before_kib,net.recv_after_kib,net.recv_option_error);
-        stat_line(y,"buffer",v,XMB_TEXT_DIM);
-        cpu_rt_end();
-        memcpy((void*)s_ovl_tex,s_ovl_stage,OVL_W*OVL_H*4);
-        return;
+        snprintf(v,sizeof v,"%.2fx / total %u / sink %u ms",useful?(double)net.media_ms/useful:0,
+            net.duration_ms,net.segment_sink_ms);
+        left("Delivery");
+        snprintf(v,sizeof v,"gap %u + body %u ms / new %u / err %u",
+            net.request_gap_ms,net.first_body_ms,net.new_connections,net.failures);
+        left("Requests");
+    }
+    PesStats video{},audio{};
+    ts_pes_stats(&video,&audio);
+    int packets;
+    unsigned pcr_breaks;
+    decode_ring_snapshot(&packets,&pcr_breaks);
+    snprintf(v,sizeof v,"%d/%d KiB / PES %u/%u / PCR %u",packets*188/1024,
+        decode_ring_cap()*188/1024,video.trunc_count,audio.trunc_count,pcr_breaks);
+    left("Decode TS");
+    snprintf(v,sizeof v,"%u total / +%u/s / %u holds",plex_play_session_underruns(),delta_empty,plex_rebuffers);
+    left("Underruns");
+    snprintf(v,sizeof v,"%.1f Mb/s / sink wait %u ms/s",input_mbps,delta_blocked);
+    left("TS read");
+    snprintf(v,sizeof v,"%uK req / %u>%uK / err %u",net.recv_requested_kib,
+        net.recv_before_kib,net.recv_after_kib,net.recv_option_error);
+    left("Socket RX");
+    char current[24]="n/a",minimum[24]="n/a";
+    if(s->ram_avail_kb!=UINT32_MAX)
+        snprintf(current,sizeof current,"%.1f MiB",s->ram_avail_kb/1024.0);
+    if(s->ram_min_avail_kb!=UINT32_MAX)
+        snprintf(minimum,sizeof minimum,"%.1f MiB",s->ram_min_avail_kb/1024.0);
+    snprintf(v,sizeof v,"%s / sampled min %s",current,minimum);
+    left("LV2 free",s->ram_avail_kb<RAM_LOW_KIB?XMB_ACCENT:XMB_TEXT_DIM);
+    if(const unsigned total=playback_memory_total_kib()) {
+        snprintf(v,sizeof v,"%.1f MiB",total/1024.0);
+        left("LV2 budget");
     }
 
-    // ---- presented-frame cadence ----
-    snprintf(v, sizeof(v), "%.2f  (%.2f ms)", (double)s->fps_ema,
-             (double)s->ft_cur_ms);
-    stat_line(y, "fps", v, XMB_TEXT); y += ST_LINE;
-
-    snprintf(v, sizeof(v), "%.1f / %.1f / %.1f ms", (double)s->ft_min_ms,
-             (double)s->ft_mean_ms, (double)s->ft_max_ms);
-    stat_line(y, "lo/av/hi", v, XMB_TEXT_DIM); y += ST_LINE;
-
-    snprintf(v, sizeof(v), "%.2f ms   n=%u", (double)s->ft_stdev_ms,
-             (unsigned)s->window_samples);
-    stat_line(y, "stdev", v, XMB_TEXT_DIM); y += ST_LINE;
-
-    snprintf(v, sizeof(v), "1%%  %.1f    0.1%%  %.1f",
-             (double)s->fps_1_low, (double)s->fps_01_low);
-    stat_line(y, "lows", v, XMB_TEXT_DIM); y += ST_LINE;
-
-    // ---- pulldown cadence ----
-    // hold_other is the honest verdict on the 2:3 gate: nonzero means frames
-    // are landing on a vblank count the cadence never asks for.
-    snprintf(v, sizeof(v), "2x %u  3x %u  other %u",
-             (unsigned)s->hold2, (unsigned)s->hold3, (unsigned)s->hold_other);
-    stat_line(y, "pulldown", v,
-              s->hold_other ? XMB_ACCENT : XMB_TEXT_DIM); y += ST_LINE;
-
-    snprintf(v, sizeof(v), "%u shown  %u long  %u missed",
-             (unsigned)s->frames_shown, (unsigned)s->long_holds,
-             (unsigned)s->missed_vsync);
-    stat_line(y, "vsync", v,
-              (s->missed_vsync || s->long_holds) ? XMB_ACCENT : XMB_TEXT_DIM);
-    y += ST_LINE;
-
-    // ---- RSX ----
-    if (s->rsx_fifo_busy_pct < 0.0f)
-        snprintf(v, sizeof(v), "n/a (no counter)");
-    else
-        snprintf(v, sizeof(v), "%.0f%% backlog", (double)s->rsx_fifo_busy_pct);
-    stat_line(y, "rsx fifo", v, XMB_TEXT_DIM); y += ST_LINE;
-
-    // ---- main memory ----
-    // Free rather than used: free is the number that decides whether the next
-    // allocation succeeds, and it is how the rest of the codebase talks about
-    // this pool (meminfo_avail_kb).  "low" is the session's tightest moment.
-    if (s->ram_total_kb)
-        snprintf(v, sizeof(v), "%u / %u MB   low %u",
-                 (unsigned)(s->ram_avail_kb     / 1024),
-                 (unsigned)(s->ram_total_kb     / 1024),
-                 (unsigned)(s->ram_min_avail_kb / 1024));
-    else
-        snprintf(v, sizeof(v), "n/a (syscall failed)");
-    stat_line(y, "ram free", v,
-              (s->ram_avail_kb && s->ram_avail_kb < RAM_LOW_KB)
-                  ? XMB_ACCENT : XMB_TEXT_DIM);
-    y += ST_LINE;
-
-    // ---- audio ----
-    // The decoder's PCM width precedes the active CellAudio port width.
-    // Six decoded channels in an eight-slot LPCM port appear as 6/8.
+    snprintf(v,sizeof v,"%s %dch > %s %dch (%s)",metrics.source_audio,metrics.source_channels,
+        metrics.target_audio,metrics.target_channels,metrics.copy_audio?"copy":"PMS convert");
+    right("Audio in",XMB_TEXT);
     const auto codec=adec_get_codec();
-    const char *codec_tag = adec_codec_name(codec);
-    if (codec == ADEC_CODEC_DTS)
-        // "dts-ma" is the one that matters: the XLL extension decoded
-        // LOSSLESSLY. "dts-hd" means the extension is present but we are
-        // playing its lossy core, which is all libdca could ever do.
-        codec_tag = adec_dts_is_lossless()    ? "dts-ma"
-                  : adec_dts_saw_extension()  ? "dts-hd" : "dts";
-    snprintf(v, sizeof(v), "%s %d/%d  pcm %.0f%%  dma %.0f%%",
-             codec_tag,
-             adec_output_channels(), audio_output_channels(),
-             (double)s->pcm_ring_pct, (double)s->dma_ring_pct);
-    stat_line(y, "aud buf", v,
-              (s->pcm_ring_pct < 25.0f) ? XMB_ACCENT : XMB_TEXT_DIM);
-    y += ST_LINE;
-
-    snprintf(v, sizeof(v), "%u  (of %u blocks)",
-             (unsigned)s->audio_starves, (unsigned)s->audio_blocks);
-    stat_line(y, "starves", v,
-              s->audio_starves ? XMB_ACCENT : XMB_TEXT_DIM); y += ST_LINE;
-
-    // ---- per-channel output level ----
-    // The dialogue diagnostic.  These are peaks of the block handed to the
-    // DMA engine, i.e. the last thing the app can see, so they separate the
-    // two reasons a centre speaker can go quiet: a centre reading far below
-    // L/R means the decode really is short of dialogue, while a healthy
-    // centre with nothing audible means the AV chain is not rendering slot 2
-    // (see centermix.h).  Rendered only for a port wider than stereo, where
-    // a centre slot exists at all.
-    if (s->ch_count >= 3) {
-        static const char *SLOT[8] = { "L", "R", "C", "E", "sl", "sr", "bl", "br" };
-        char lv[96];
-        int  n = 0;
-        for (int c = 0; c < s->ch_count && c < 8 && n < (int)sizeof(lv) - 12; c++) {
-            int db = peak_db(s->ch_peak[c]);
-            n += snprintf(lv + n, sizeof(lv) - n, "%s%s%d",
-                          c ? " " : "", SLOT[c], db);
-        }
-        // Flag the case that matters: front L/R clearly active while the
-        // centre sits 20 dB under them is the "dialogue missing" signature.
-        const int dbl = peak_db(s->ch_peak[0]);
-        const int dbr = peak_db(s->ch_peak[1]);
-        const int dbc = peak_db(s->ch_peak[2]);
-        const int fronts = (dbl > dbr) ? dbl : dbr;
-        const bool centre_dead = (fronts > -40) && (dbc < fronts - 20);
-        stat_line(y, "ch peak", lv, centre_dead ? XMB_ACCENT : XMB_TEXT_DIM);
-        y += ST_LINE;
+    const char *tag=codec!=ADEC_CODEC_DTS?adec_codec_name(codec):
+        adec_dts_is_lossless()?"dts-ma":adec_dts_saw_extension()?"dts-hd":"dts";
+    if(native_audio_raw()) snprintf(v,sizeof v,"%s / no local PCM decode",video_ts_audio_name());
+    else snprintf(v,sizeof v,"%s / %dch / CPU %.0f%%",tag,adec_output_channels(),audio_cpu);
+    right("Decode");
+    if(s_audio_ok) {
+        const auto output=native_audio_output_codec();
+        const char *label=output==PLEX_CODEC_PCM?"PCM":plex_codec_label(plex_audio_name(output));
+        const int channels=native_audio_output_channels();
+        if(native_audio_raw() && !native_audio_clock()) snprintf(v,sizeof v,"%s / starting",label);
+        else if(channels) snprintf(v,sizeof v,"%s / %s %dch",native_audio_route_name(),label,channels);
+        else snprintf(v,sizeof v,"%s / %s",native_audio_route_name(),label);
+    } else snprintf(v,sizeof v,"Unavailable");
+    right("Audio out",XMB_TEXT);
+    const char *fallback=native_audio_fallback_name();
+    const unsigned native_code=native_audio_error_code();
+    if(*fallback && native_code)
+        snprintf(v,sizeof v,"%s / %s %08X",native_audio_request_name(),fallback,native_code);
+    else if(*fallback)
+        snprintf(v,sizeof v,"%s / %s",native_audio_request_name(),fallback);
+    else snprintf(v,sizeof v,"%s",native_audio_request_name());
+    right("Requested");
+    if(native_audio_raw()) {
+        snprintf(v,sizeof v,"%u audio frames queued",native_audio_ready_frames());
+        right("Bitstream");
+    } else {
+        snprintf(v,sizeof v,"PCM %.0f%% / DMA %.0f%% / E-AC-3 err %u",s->pcm_ring_pct,s->dma_ring_pct,adec_eac3_bad_frames());
+        right("Audio buffer");
+        snprintf(v,sizeof v,"%u of %u blocks / +%u/s",s->audio_starves,s->audio_blocks,delta_starves);
+        right("Audio gaps");
+    }
+    if(!native_audio_raw() && s->ch_count>=3) {
+        static const char *const slots[]={"L","R","C","E","SL","SR","BL","BR"};
+        size_t used=0;
+        for(int i=0;i<s->ch_count && i<8;++i)
+            used+=snprintf(v+used,sizeof v-used,"%s%s%d",i?" ":"",slots[i],peak_db(s->ch_peak[i]));
+        right("Peak dBFS");
     }
 
-    // ---- A/V sync ----
-    snprintf(v, sizeof(v), "%+.1f ms  %s", (double)s->avsync_us / 1000.0,
-             s->avsync_locked ? "LOCK" : "----");
-    stat_line(y, "a/v", v, s->avsync_locked ? XMB_TEXT_DIM : XMB_ACCENT);
+    snprintf(v,sizeof v,"%u in / %u out / %u shown",__atomic_load_n(&video_submitted,__ATOMIC_RELAXED),
+        __atomic_load_n(&video_decoded,__ATOMIC_RELAXED),s->frames_shown);
+    right("VDEC");
+    snprintf(v,sizeof v,"Q %d/%d / late +%u/s / err %u%s",jbuf_count(),jbuf_cap(),delta_late,
+        __atomic_load_n(&video_rejected,__ATOMIC_RELAXED),s_vdec_error?" VDEC":"");
+    right("Pictures");
+    snprintf(v,sizeof v,"%.2f fps / %.1f ms / %+.1f ms A/V %s",s->fps_ema,s->ft_cur_ms,s->avsync_us/1000.0,
+        s->avsync_locked?"lock":"");
+    right("Timing");
+    snprintf(v,sizeof v,"%.1f/%.1f/%.1f ms / SD %.2f / n %u",
+        s->ft_min_ms,s->ft_mean_ms,s->ft_max_ms,s->ft_stdev_ms,s->window_samples);
+    right("Frame times");
+    snprintf(v,sizeof v,"1%% %.1f / 0.1%% %.1f fps",s->fps_1_low,s->fps_01_low);
+    right("FPS lows");
+    snprintf(v,sizeof v,"2x %u / 3x %u / other %u",s->hold2,s->hold3,s->hold_other);
+    right("Pulldown",s->hold_other?XMB_ACCENT:XMB_TEXT_DIM);
+    snprintf(v,sizeof v,"%u long / %u missed",s->long_holds,s->missed_vsync);
+    right("Vsync",s->long_holds || s->missed_vsync?XMB_ACCENT:XMB_TEXT_DIM);
+    if(s->rsx_fifo_busy_pct>=0) snprintf(v,sizeof v,"%.0f%% backlog",s->rsx_fifo_busy_pct);
+    else snprintf(v,sizeof v,"Counter unavailable");
+    right("RSX FIFO");
 
     cpu_rt_end();
-
-    memcpy((void*)s_ovl_tex, s_ovl_stage, OVL_W * OVL_H * 4);
+    memcpy((void*)s_ovl_tex,s_ovl_stage,OVL_W*OVL_H*4);
 }
 
 void player_stats_render_overlay(void) {
     // Runtime switch: off means zero rendering cost.  No compose, no text
     // layout, no draw call — the counters above keep running so the panel is
     // already populated the moment it is switched on.
-    if (!statsovl_shown()) return;
+    if (!statsovl_shown() || !plex_play_ready()) return;
 
     if (!s_ovl_stage || !s_ovl_tex) {
         player_stats_overlay_alloc();          // enabled mid-session

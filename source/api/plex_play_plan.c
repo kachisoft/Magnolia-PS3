@@ -366,7 +366,24 @@ void plex_hls_prepare_video(PlexPlayPlan *plan) {
     }
 }
 
+int plex_plan_media_ceiling(const PlexPlayPlan *plan) {
+    if(plan->media_ceiling_kbps || plan->media_scheme!=PLEX_MEDIA_HTTP) return plan->media_ceiling_kbps;
+    return plan->range_transport && plan->http_video_target_kbps ? PLEX_HTTP_RANGE_KBPS : 0;
+}
+void plex_plan_policy_label(PlexMediaScheme scheme,int total,int video,int range,char *out,size_t cap) {
+    const char *wire=scheme==PLEX_MEDIA_HTTP?"HTTP":"HTTPS";
+    if(total && video && scheme==PLEX_MEDIA_HTTPS)
+        snprintf(out,cap,"%s / %g Mb/s total max, %g Mb/s video target",wire,total/1000.0,video/1000.0);
+    else if(total && video)
+        snprintf(out,cap,"%s / %g Mb/s video, %g Mb/s total max",wire,video/1000.0,total/1000.0);
+    else if(total) snprintf(out,cap,"%s / %g Mb/s total max",wire,total/1000.0);
+    else if(video) snprintf(out,cap,"%s / %g Mb/s video %s",wire,video/1000.0,range?"limit":"target");
+    else snprintf(out,cap,"%s / No bitrate cap",wire);
+}
+
 int plex_plan_video_target(const PlexPlayPlan *plan) {
+    if(plan->media_scheme==PLEX_MEDIA_HTTPS && plan->media_ceiling_kbps &&
+       !plan->range_transport && plan->mode==PLEX_PLAN_VIDEO) return plan->kbps;
     if(plan->range_transport && plan->http_video_target_kbps==PLEX_HTTP_HLS_VIDEO_KBPS) return 0;
     return plan->http_video_target_kbps;
 }

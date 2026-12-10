@@ -35,6 +35,7 @@
 
 static buf_anim    s_anim;
 static bool        s_on = false;
+static bool        s_video_black = false;
 static bool        s_flip_pending = false;
 static u64         s_last_draw = 0;
 static char        s_title[128];
@@ -52,7 +53,8 @@ static inline u8 a8(float a) {
     return (u8)(a * 255.0f + 0.5f);
 }
 
-void buffering_begin(const char *item_id, const char *title) {
+void buffering_begin(const char *item_id, const char *title,bool video_black) {
+    s_video_black=video_black;
     buf_anim_start(&s_anim, timing_get_us());
     s_on = true;
     s_flip_pending = false;
@@ -65,7 +67,7 @@ void buffering_begin(const char *item_id, const char *title) {
     // the next episode the slots still hold the previous one's: better the
     // plain background than the wrong picture.
     s_art = -1;
-    if (item_id && item_id[0] && ui_card_gpu_ready()) {
+    if (!video_black && item_id && item_id[0] && ui_card_gpu_ready()) {
         if (strcmp(ui_gpu_tex_tag(GPU_TEX_BACKDROP), item_id) == 0)    s_art = GPU_TEX_BACKDROP;
         else if (strcmp(ui_gpu_tex_tag(GPU_TEX_POSTER), item_id) == 0) s_art = GPU_TEX_POSTER;
     }
@@ -109,7 +111,7 @@ static void draw_gpu(const buf_frame &f) {
         u8 va[4];
         for (int i = 0; i < 4; i++) va[i] = a8(1.0f - ua * (1.0f - base[i]));
         wave_draw_ramp_gpu(0, 0, W, H, Velvet::background, true, 4, vp, va);
-    } else {
+    } else if (!s_video_black) {
         wave_draw_glow_gpu(BX(640), BY(330), UIS_W(620), UIS_H(420),
                            (u8)(s_pal.deep >> 16), (u8)(s_pal.deep >> 8), (u8)s_pal.deep,
                            a8(0.9f * ua));
@@ -119,7 +121,7 @@ static void draw_gpu(const buf_frame &f) {
     const int cx = BX(640), cy = BY(318);
     const float R = (float)UIS_H(64), T = (float)UIS_H(3) < 2.0f ? 2.0f : (float)UIS_H(3);
     const u32 g = s_pal.glow;
-    wave_draw_glow_gpu(cx, cy, UIS_H(150), UIS_H(150),
+    if (!s_video_black) wave_draw_glow_gpu(cx, cy, UIS_H(150), UIS_H(150),
                        (u8)(g >> 16), (u8)(g >> 8), (u8)g, a8(f.glow_a * ua));
     if (f.track_a > 0.0f)
         wave_draw_ring_arc_gpu(cx, cy, R, T * 0.66f, 0.0f, 1.0f, 72,
@@ -150,7 +152,7 @@ static void draw_gpu(const buf_frame &f) {
 static void draw_text(const buf_frame &f) {
     // Quantised fades (depth_mix_q's rule): a fading label reuses cached runs.
     const float q = (float)(int)(f.ui_a * 16.0f + 0.5f) / 16.0f;
-    const u32 bg = Velvet::background;
+    const u32 bg = s_video_black?0:Velvet::background;
     const int W = (int)display_width;
 
     if (s_label[0]) {
@@ -190,7 +192,7 @@ void buffering_frame(void) {
     buf_frame f;
     buf_anim_eval(&s_anim, now, &f);
 
-    clearScreen(Velvet::background);
+    clearScreen(s_video_black?0:Velvet::background);
     draw_gpu(f);
     rsxSync();
     const int size=(int)(UIS_H(78)*f.mark_scale);

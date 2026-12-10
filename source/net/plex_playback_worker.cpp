@@ -40,6 +40,7 @@ static sys_ppu_thread_t thread;
 static PlexTransportStats transport_stats;
 static unsigned startup_segments, startup_media_ms;
 static unsigned blocked_ms, read_bytes, underruns;
+static unsigned presenting, session_underruns;
 static unsigned consumed_bytes, published_bytes;
 static volatile unsigned starved, producer_wait_since_ms;
 static unsigned fallback_stage, fallback_result;
@@ -308,7 +309,10 @@ static bool prepare_ring(bool hls) {
     if(plex_play_capacity()==(hls?PLEX_HLS_TARGET:PLEX_STREAM_CAP)) return true;
     if(plex_ring_allocate(&ring,allocation,hls?PLEX_HLS_TARGET:PLEX_STREAM_CAP)) {
 #ifdef __PPU__
-        magnolia_event(MAG_PLAY_BUFFER,(int)(allocation/1024),(int)meminfo_avail_kb(),hls);
+        playback_memory_sample(hls?PLAY_MEMORY_HLS:PLAY_MEMORY_ADAPTER);
+        u32 memory,low;
+        const bool valid=playback_memory_read(&memory,&low);
+        magnolia_event(MAG_PLAY_BUFFER,(int)(allocation/1024),valid?(int)memory:-1,hls);
 #endif
         return true;
     }
@@ -540,6 +544,7 @@ bool plex_play_start(const PlexLibraryServer &selected,int id,const PlexPlayPlan
     transport_stats.startup_segment=startup_segment;
     transport_stats.hls_began_ms=resumed_hls_budget;
     blocked_ms=read_bytes=underruns=consumed_bytes=published_bytes=0;
+    __atomic_store_n(&presenting,0,__ATOMIC_RELAXED);
     __atomic_store_n(&starved,0,__ATOMIC_RELAXED);
     __atomic_store_n(&producer_wait_since_ms,0,__ATOMIC_RELAXED);
     __atomic_store_n(&fallback_stage,0,__ATOMIC_RELAXED);
@@ -613,10 +618,16 @@ static void publish_consumed() {
     published_bytes=consumed_bytes;
     __atomic_store_n(&read_bytes,published_bytes,__ATOMIC_RELAXED);
 }
+void plex_play_stats_begin() { __atomic_store_n(&session_underruns,0,__ATOMIC_RELAXED); }
+void plex_play_mark_presenting() { __atomic_store_n(&presenting,1,__ATOMIC_RELEASE); }
+unsigned plex_play_session_underruns() { return __atomic_load_n(&session_underruns,__ATOMIC_RELAXED); }
+
 static void note_starved() {
     publish_consumed();
     if(!__atomic_load_n(&starved,__ATOMIC_RELAXED)) {
         __atomic_add_fetch(&underruns,1,__ATOMIC_RELAXED);
+        if(__atomic_load_n(&presenting,__ATOMIC_ACQUIRE))
+            __atomic_add_fetch(&session_underruns,1,__ATOMIC_RELAXED);
         __atomic_store_n(&starved,1,__ATOMIC_RELEASE);
     }
 }
@@ -708,7 +719,12 @@ PlexPlaybackStats plex_play_stats() {
              __atomic_load_n(&transport_stats.input_complete,__ATOMIC_ACQUIRE),
              (unsigned)plex_play_startup_stage(),0,0,nullptr,0,PLEX_HLS_AUDIO_INITIAL,
              __atomic_load_n(&transport_stats.range_coverage,__ATOMIC_ACQUIRE),
-             __atomic_load_n(&transport_stats.range_failed,__ATOMIC_ACQUIRE),0},
+             __atomic_load_n(&transport_stats.range_failed,__ATOMIC_ACQUIRE),0,
+             __atomic_load_n(&transport_stats.range_capacity,__ATOMIC_ACQUIRE),
+             __atomic_load_n(&transport_stats.range_target,__ATOMIC_RELAXED),
+             __atomic_load_n(&transport_stats.range_sparse_requests,__ATOMIC_RELAXED),
+             __atomic_load_n(&transport_stats.range_busy_since_ms,__ATOMIC_ACQUIRE),
+             __atomic_load_n(&transport_stats.range_position,__ATOMIC_RELAXED)},
             plex_play_buffered(),total_blocked,
             __atomic_load_n(&read_bytes,__ATOMIC_RELAXED),__atomic_load_n(&underruns,__ATOMIC_RELAXED),
             plan.range_transport?PLEX_ROUTE_RANGE:PLEX_ROUTE_HLS,
@@ -720,6 +736,6 @@ PlexPlaybackStats plex_play_stats() {
             plan.source_channels,plan.channels,plan.copy_audio!=0,plan.mode,
             plan.range_transport!=0,
             plan.media_scheme,
-            plan.range_transport && plan.media_scheme==PLEX_MEDIA_HTTP?PLEX_HTTP_RANGE_KBPS:plan.media_ceiling_kbps,
+            plex_plan_media_ceiling(&plan),
             plex_plan_video_target(&plan)};
 }

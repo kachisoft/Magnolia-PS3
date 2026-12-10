@@ -80,6 +80,8 @@ int plex_subtitle_excluded_on_hls(const PlexSubtitleTrack *track);
 int plex_subtitle_next(const PlexPlayPlan *plan,const PlexSubtitleTrack *tracks,int count,int current);
 int plex_dts_hd(const char *codec);
 void plex_hls_prepare_video(PlexPlayPlan *plan);
+int plex_plan_media_ceiling(const PlexPlayPlan *plan);
+void plex_plan_policy_label(PlexMediaScheme scheme,int total_kbps,int video_kbps,int range,char *out,size_t cap);
 int plex_plan_video_target(const PlexPlayPlan *plan);
 int plex_hls_lossless_trial(const PlexPlayPlan *plan);
 void plex_hls_prepare_audio(PlexPlayPlan *plan);

@@ -735,17 +735,27 @@ bool mp4_reader_seek(Mp4Reader *r, int video_track, uint64_t target_ns) {
     return !f->err;
 }
 
+static const Cur *next_sample(const Mp4Reader *r) {
+    const Cur *best = NULL;
+    int64_t best_t = 0;
+    for (int k = 0; k < r->n; k++) {
+        const Cur *c = &r->cur[k];
+        if (c->done) continue;
+        const int64_t d = cur_dts_ns(c);
+        if (!best || d < best_t) { best = c; best_t = d; }
+    }
+    return best;
+}
+
+uint64_t mp4_reader_next_offset(const Mp4Reader *r,uint64_t eof) {
+    const Cur *best=next_sample(r);
+    return best?best->off:eof;
+}
+
 int mp4_reader_next(Mp4Reader *r, MkvFrame *out) {
     Mp4File *f = r->f;
     for (;;) {
-        Cur *best = NULL;
-        int64_t best_t = 0;
-        for (int k = 0; k < r->n; k++) {
-            Cur *c = &r->cur[k];
-            if (c->done) continue;
-            const int64_t d = cur_dts_ns(c);
-            if (!best || d < best_t) { best = c; best_t = d; }
-        }
+        Cur *best = const_cast<Cur *>(next_sample(r));
         if (!best) return 0;
         Mp4Trk *t = best->t;
         const uint32_t size = sample_size(f, t, best->i);

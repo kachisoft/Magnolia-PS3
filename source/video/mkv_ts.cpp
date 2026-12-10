@@ -582,4 +582,6 @@ void mkv_ts_close(MkvTs *t) { free(t); }
 
 void mkv_ts_release(void) { free(s_frame_buf); s_frame_buf = NULL; }
 
+uint64_t mkv_ts_next_offset(const MkvTs *t) { return t->r.pos; }
+
 void mkv_ts_stats(const MkvTs *t, MkvTsStats *out) { *out = t->st; }

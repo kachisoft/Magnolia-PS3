@@ -13,6 +13,7 @@ bool plex_play_terminated();
 const char *plex_play_termination_text();
 void plex_play_cancel();
 bool plex_play_active();
+uint64_t plex_play_range_coverage();
 bool plex_play_ready();
 int plex_play_startup_stage();
 // Call after acquiring readiness. Negotiation may have selected stereo AAC.

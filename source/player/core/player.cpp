@@ -1650,6 +1650,11 @@ void show_player_run(const JFItem *item, u32 resume_secs,
             decode_ring_cap()*TS_PACKET_SIZE/1024,(int)pcr_breaks);
         magnolia_event(MAG_STREAM_QUEUES,adec_pes_pending(),adec_pcm_available(),jbuf_count());
         magnolia_event(MAG_STREAM_STATE,accepted.kbps,(int)meminfo_avail_kb(),(int)metrics.route);
+        if(accepted.range_transport) {
+            const uint64_t coverage=metrics.transport.range_coverage;
+            magnolia_event(MAG_RANGE_CACHE,(int)((uint32_t)coverage/1024),
+                (int)((coverage>>32)/1024),(int)metrics.transport.read_wait_ms);
+        }
         magnolia_event(MAG_STREAM_BITRATE,accepted.source_container_kbps,
             accepted.source_kbps,accepted.kbps);
         magnolia_event(MAG_STREAM_CEILING,metrics.video_target_kbps,metrics.media_ceiling_kbps,accepted.media_scheme);
@@ -2149,9 +2154,11 @@ void show_player_run(const JFItem *item, u32 resume_secs,
             const bool adapter_full=adapter>=PLEX_STREAM_CAP-PLEX_TS_PACKET;
             const unsigned buffered=adapter+(unsigned)queued*TS_PACKET_SIZE;
             reserve=PlexRebuffer::recovery_reserve(reserve,buffered,adapter_full,downstream_full);
+            const uint64_t range= session_plan.range_transport ? plex_play_range_coverage() : 0;
+            const bool forward_ready=(uint32_t)range >= range>>32;
             const bool buffering=plex_rebuffer.update(now,!ps.paused,plex_play_input_ended(),
                 buffered,reserve,pictures,
-                pcm>=1024,adapter>=128*1024);
+                pcm>=1024,adapter>=128*1024 && forward_ready);
             if(buffering!=was_buffering) {
                 ps.paused=buffering;
                 const auto transport=plex_play_stats().transport;

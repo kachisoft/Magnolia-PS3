@@ -219,6 +219,12 @@ int main() {
     // an empty decode ring, and two pictures. Keep the requested reserve.
     constexpr unsigned target=4095*1024, full_adapter=1024*1024;
     PlexRebuffer range;
+    PlexRebuffer cache_gate;
+    assert(!cache_gate.update(14000000,true,false,0,target,0));
+    assert(cache_gate.update(14200000,true,false,0,target,0));
+    assert(cache_gate.update(17400000,false,false,target,target,8,true,false));
+    assert(!cache_gate.update(17500000,false,false,target,target,8,true,true));
+
     assert(!range.update(16000000,true,false,0,target,0));
     assert(range.update(16200000,true,false,0,target,0));
     unsigned goal=PlexRebuffer::recovery_reserve(target,full_adapter,true,false);

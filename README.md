@@ -23,6 +23,20 @@ Magnolia aims to preserve original media quality, prioritize audio quality, avoi
 - Per-server Low Bitrate Mode
 - Magnolia Velvet interface with HD, standard-definition and 4:3 CRT layouts
 
+## Screenshots
+
+Captured on a physical PlayStation 3.
+
+![Movies library](docs/screenshots/movies-library.png)
+
+![Home screen](docs/screenshots/home.png)
+
+![TV series library](docs/screenshots/tv-library.png)
+
+![Movie details](docs/screenshots/movie-details.png)
+
+![Playback settings](docs/screenshots/playback-settings.png)
+
 ## Playback and bitrate policy
 
 Magnolia uses original-container Ranges for compatible media and requests Plex HLS when media needs conversion or the original route cannot be used. Playback decisions preserve original video and audio when the console, server and selected route support them.

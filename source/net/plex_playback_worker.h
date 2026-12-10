@@ -24,6 +24,7 @@ bool plex_play_input_complete();
 bool plex_play_http_failed();
 bool plex_play_starved();
 unsigned plex_play_buffered();
+unsigned plex_play_capacity();
 bool plex_play_reap();
 PlexDiscoveryIO plex_play_result();
 PlexPlayDiagnostic plex_play_diagnostic();

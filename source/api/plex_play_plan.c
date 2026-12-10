@@ -90,12 +90,14 @@ static PlexAudioCodec range_audio(const PlexVersion *v) {
     if(!strcmp(v->audio,"mp3") && v->channels<=2) return PLEX_CODEC_MP3;
     return audio_codec(v->audio);
 }
-static PlexPlayPlan choose(const PlexVersion *v,int display,int aspect_4_3,PlexMediaScheme scheme,int low_bitrate) {
+static PlexPlayPlan choose(const PlexVersion *v,int display,int aspect_4_3,PlexMediaScheme scheme,int bitrate_mode) {
     PlexPlayPlan p; memset(&p,0,sizeof p);
     p.media_scheme=scheme;
     p.media_ceiling_kbps=scheme==PLEX_MEDIA_HTTPS?5000:0;
-    p.http_video_target_kbps=scheme==PLEX_MEDIA_HTTP?
-        (low_bitrate?PLEX_HTTP_LOW_VIDEO_KBPS:PLEX_HTTP_HLS_VIDEO_KBPS):0;
+    const int unlimited=scheme==PLEX_MEDIA_HTTP && bitrate_mode==PLEX_BITRATE_UNLIMITED;
+    const int low=bitrate_mode==PLEX_BITRATE_LOW;
+    p.http_video_target_kbps=scheme==PLEX_MEDIA_HTTP && !unlimited?
+        (low?PLEX_HTTP_LOW_VIDEO_KBPS:PLEX_HTTP_HLS_VIDEO_KBPS):0;
     const int media_ceiling=p.media_ceiling_kbps;
     if(v->media_index<0 || v->part_index<0 || !*v->video) return p;
     p.media_index=v->media_index; p.part_index=v->part_index; p.media_id=v->media_id; p.source_height=v->height;
@@ -126,8 +128,8 @@ static PlexPlayPlan choose(const PlexVersion *v,int display,int aspect_4_3,PlexM
     p.source_container_kbps=total_kbps;
     const int http_video_fits=v->video_bitrate>0 && v->video_bitrate<=p.http_video_target_kbps;
     const int range_ceiling=media_ceiling?media_ceiling:PLEX_HTTP_RANGE_KBPS;
-    const int original_fits=total_kbps>0 && total_kbps<=range_ceiling &&
-        (media_ceiling || !low_bitrate || http_video_fits);
+    const int original_fits=unlimited ||
+        (total_kbps>0 && total_kbps<=range_ceiling && (media_ceiling || !low || http_video_fits));
     const int mux_budget=media_ceiling/20;
     const int audio_conversion_budget=v->channels>=6?1024:512;
     const int source_audio_budget=v->audio_bitrate>0?v->audio_bitrate:
@@ -138,7 +140,7 @@ static PlexPlayPlan choose(const PlexVersion *v,int display,int aspect_4_3,PlexM
         (long long)source_kbps+mux_budget+audio_conversion_budget<=media_ceiling;
     const PlexAudioCodec original_audio=original_fits?range_audio(v):PLEX_CODEC_UNKNOWN;
     const int fits=media_ceiling?(original_fits || selected_fits || video_copy_fits):
-        (original_audio || http_video_fits);
+        (unlimited || original_audio || http_video_fits);
     if(native_video(v) && fits) {
         p.width=v->width; p.height=v->height; p.fps=(v->fps100+99)/100;
         p.kbps=v->video_bitrate>0?v->video_bitrate:v->bitrate;
@@ -273,7 +275,7 @@ int plex_next_part_offset(const PlexPlayPlan *plan) {
 }
 
 PlexMediaChoice plex_choose_item(const PlexVersion *parts,int count,int display,int crt,
-    PlexMediaScheme scheme,int movie_ms,int movie_duration_ms,int media_index,int low_bitrate,PlexTrackPreference preference) {
+    PlexMediaScheme scheme,int movie_ms,int movie_duration_ms,int media_index,int bitrate_mode,PlexTrackPreference preference) {
     PlexMediaChoice best;
     memset(&best,0,sizeof best);
     best.entry=best.audio=best.subtitle=-1;
@@ -303,7 +305,7 @@ PlexMediaChoice plex_choose_item(const PlexVersion *parts,int count,int display,
                 part.audio_index_plus_one=track->index_plus_one;
                 for(int k=0;k<part.audio_count;++k) part.audio_choices[k].selected=(k==a);
             }
-            PlexPlayPlan plan=choose(&part,display,crt,scheme,low_bitrate);
+            PlexPlayPlan plan=choose(&part,display,crt,scheme,bitrate_mode);
             if(!plan.mode) { valid=0; break; }
             const int s=subtitle_choice(&part,&plan,preference);
             // Embedded tracks and PGS must not force a different video encode.
@@ -343,9 +345,9 @@ PlexMediaChoice plex_choose_item(const PlexVersion *parts,int count,int display,
 }
 
 PlexPlayPlan plex_choose_media_plan(const PlexVersion *versions,int count,int display,int aspect_4_3,
-                                  PlexMediaScheme scheme,int low_bitrate) {
+                                  PlexMediaScheme scheme,int bitrate_mode) {
     const PlexTrackPreference preference={NULL,NULL,0};
-    return plex_choose_item(versions,count,display,aspect_4_3,scheme,0,0,-1,low_bitrate,preference).plan;
+    return plex_choose_item(versions,count,display,aspect_4_3,scheme,0,0,-1,bitrate_mode,preference).plan;
 }
 PlexPlayPlan plex_choose_plan_for_output(const PlexVersion *v,int n,int display,int aspect_4_3) {
     return plex_choose_media_plan(v,n,display,aspect_4_3,PLEX_MEDIA_HTTP,0);

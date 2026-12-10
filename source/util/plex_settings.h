@@ -1,4 +1,5 @@
 #pragma once
+#include "plex_play_plan.h"
 #include <stdint.h>
 
 struct PlexSettings {
@@ -35,5 +36,5 @@ PlexSettingsError plex_settings_error();
 char plex_http_choice_read(const char *directory,const uint8_t key[32]);
 bool plex_http_choice_write(const char *directory,const uint8_t key[32],char choice);
 // Key is a digest of the server's stable identifier, independent of credentials.
-bool plex_low_bitrate_read(const char *directory,const uint8_t key[32]);
-bool plex_low_bitrate_write(const char *directory,const uint8_t key[32],bool enabled);
+PlexBitrateMode plex_bitrate_read(const char *directory,const uint8_t key[32]);
+bool plex_bitrate_write(const char *directory,const uint8_t key[32],PlexBitrateMode mode);

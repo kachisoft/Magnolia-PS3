@@ -365,6 +365,30 @@ static void http_range_ceiling(void) {
     }
 }
 
+static void unlimited_bitrate(void) {
+    const char session[]="00001111222233334444555566667777";
+    PlexVersion v={.width=1920,.height=1080,.fps100=2400,.channels=8,.bitrate=25000,.part_count=1,
+        .video="h264",.audio="truehd",.container="mkv",.part="/library/parts/1/file.mkv"};
+    PlexPlayPlan p=plex_choose_media_plan(&v,1,1080,0,PLEX_MEDIA_HTTP,PLEX_BITRATE_UNLIMITED);
+    assert(p.original_audio==PLEX_CODEC_TRUEHD && !p.http_video_target_kbps);
+    assert(plex_choose_media_plan(&v,1,1080,0,PLEX_MEDIA_HTTP,PLEX_BITRATE_STANDARD).original_audio==0);
+    v.bitrate=0;
+    assert(plex_choose_media_plan(&v,1,1080,0,PLEX_MEDIA_HTTP,PLEX_BITRATE_UNLIMITED).original_audio==PLEX_CODEC_TRUEHD);
+    assert(plex_choose_media_plan(&v,1,1080,0,PLEX_MEDIA_HTTPS,PLEX_BITRATE_UNLIMITED).original_audio==0);
+    strcpy(v.video,"hevc");
+    p=plex_choose_media_plan(&v,1,1080,0,PLEX_MEDIA_HTTP,PLEX_BITRATE_UNLIMITED);
+    assert(p.mode==PLEX_PLAN_VIDEO && p.copy_audio && !p.original_audio);
+    for(int stage=PLEX_STAGE_DECISION;stage<=PLEX_STAGE_START;stage++) {
+        char path[600];
+        assert(plex_plan_request(&p,1,session,stage,path,sizeof path));
+        assert(!strstr(path,"Bitrate=") && !strstr(path,"videoQuality=") && strstr(path,"videoResolution="));
+    }
+    const PlexPlayPlan secure=plex_choose_media_plan(&v,1,1080,0,PLEX_MEDIA_HTTPS,PLEX_BITRATE_UNLIMITED);
+    const PlexPlayPlan standard=plex_choose_media_plan(&v,1,1080,0,PLEX_MEDIA_HTTPS,PLEX_BITRATE_STANDARD);
+    assert(secure.media_ceiling_kbps==5000 && secure.kbps==standard.kbps && !secure.http_video_target_kbps);
+    assert(plex_choose_media_plan(&v,1,1080,0,PLEX_MEDIA_HTTP,99).http_video_target_kbps==10000);
+}
+
 static void resume_and_play_again(void) {
     const int duration=2626000, saved=2400000;
     assert(plex_playback_start_ms(saved,duration,0)==saved);
@@ -388,6 +412,7 @@ static void resume_and_play_again(void) {
 int main(void) {
     resume_and_play_again();
     http_range_ceiling();
+    unlimited_bitrate();
     hls_lossless_copy_decision();
     targeted_hls_requests();
     low_bitrate_policy();

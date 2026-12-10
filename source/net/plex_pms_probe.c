@@ -162,6 +162,11 @@ typedef struct {
 #define PLEX_HLS_STARTUP_MS 66000
 #endif
 
+static uint64_t startup_end(const MediaConnection *connection) {
+    const PlexTransportStats *gate=connection->startup_gate;
+    return gate && gate->hls_fill_deadline?gate->hls_fill_deadline:connection->startup_deadline;
+}
+
 static int startup_pending(const MediaConnection *connection) {
     return connection->startup_deadline &&
         (!connection->startup_gate || !connection->startup_gate->gate_ready);
@@ -408,7 +413,7 @@ static int media_progress(void *ctx,curl_off_t a,curl_off_t b,curl_off_t c,curl_
     if(m->range_closing && __atomic_load_n(m->range_closing,__ATOMIC_ACQUIRE)) return 1;
     const uint64_t now=media_millis();
     if(startup_pending(m->connection) && !m->stop) {
-        if(now<m->connection->startup_deadline) return 0;
+        if(now<startup_end(m->connection)) return 0;
         m->timeout=1;
         return 1;
     }
@@ -455,7 +460,7 @@ static PlexDiscoveryIO pms_request(PlexDiscoveryAccount *account,const PlexResou
     if(account->cancelled && __atomic_load_n(account->cancelled,__ATOMIC_ACQUIRE)) { diagnostic(account,PLEX_PROBE_CANCEL_ACK,0); diagnostic(account,PLEX_PROBE_RESULT,0); return PLEX_DISC_IO_CANCELLED; }
     long startup_remaining=0;
     if(media && !media->stop && startup_pending(media->connection)) {
-        const uint64_t now=media_millis(),deadline=media->connection->startup_deadline;
+        const uint64_t now=media_millis(),deadline=startup_end(media->connection);
         if(now>=deadline) return PLEX_DISC_IO_TIMEOUT;
         startup_remaining=(long)(deadline-now);
     }
@@ -1324,7 +1329,7 @@ static PlexDiscoveryIO fetch_media(MediaConnection *connection,PlexDiscoveryAcco
         uint64_t previous_end=0;
         for(;;) {
             if(cancelled && __atomic_load_n(cancelled,__ATOMIC_ACQUIRE)) { result=PLEX_DISC_IO_CANCELLED; break; }
-            if(startup_pending(connection) && media_millis()>=connection->startup_deadline) {
+            if(startup_pending(connection) && media_millis()>=startup_end(connection)) {
                 result=PLEX_DISC_IO_TIMEOUT;
                 break;
             }
@@ -1440,14 +1445,16 @@ static PlexDiscoveryIO fetch_media(MediaConnection *connection,PlexDiscoveryAcco
 hls_finished:
     if(result==PLEX_DISC_IO_TIMEOUT && startup_pending(connection)) {
         const uint64_t now=media_millis();
-        if(now>=startup_limit)
+        if(gated && stats->hls_fill_deadline)
+            diag->reason=PLEX_REASON_HLS_BUFFER;
+        else if(now>=startup_limit)
             diag->reason=PLEX_REASON_HLS_BUDGET;
         else if(connection->startup_deadline!=startup_limit)
             diag->reason=PLEX_REASON_HLS_INIT;
     }
     connection->startup_deadline=startup_limit;
     if(stats && plan->media_scheme==PLEX_MEDIA_HTTP && plex_media_can_retry_https(result) &&
-       diag->reason!=PLEX_REASON_HLS_BUDGET)
+       diag->reason!=PLEX_REASON_HLS_BUDGET && diag->reason!=PLEX_REASON_HLS_BUFFER)
         __atomic_store_n(&stats->http_input_failed,1,__ATOMIC_RELEASE);
     hls_phase(connection,-(1+(int)result));
     return result;

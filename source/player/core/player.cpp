@@ -910,6 +910,7 @@ void show_player_run(const JFItem *item, u32 resume_secs,
     // manual SELECT prompt.
     bool auto_next      = have_next && strcmp(item->type, "Episode") == 0;
     bool in_auto_window = false;   // last frame was inside the countdown
+    bool hls_recovery_timeout=false;
     bool user_stopped   = false;   // START pressed (never auto-advance)
     uint64_t plex_exit_deadline=0;
     bool plex_exit_hint=false;
@@ -1607,6 +1608,7 @@ void show_player_run(const JFItem *item, u32 resume_secs,
     player_flip_resync();
     bool flip_queued  = false;
     PlexRebuffer plex_rebuffer;
+    u64 next_buffer_feedback=0;
     PlexPlaybackDiagSchedule plex_diag_schedule;
     uint64_t plex_diag_payload_bytes=0;
     unsigned plex_diag_blocked_ms=0;
@@ -1645,7 +1647,7 @@ void show_player_run(const JFItem *item, u32 resume_secs,
         magnolia_event(MAG_STREAM_CALLBACK,(int)metrics.transport.body_processing_ms,
             (int)blocked_delta,callback_state);
         magnolia_event(MAG_STREAM_BUFFER,(int)(metrics.buffered/1024),
-            PLEX_STREAM_CAP/1024,0);
+            (int)(plex_play_capacity()/1024),(int)metrics.underruns);
         magnolia_event(MAG_STREAM_DECODE_BUFFER,ring_packets*TS_PACKET_SIZE/1024,
             decode_ring_cap()*TS_PACKET_SIZE/1024,(int)pcr_breaks);
         magnolia_event(MAG_STREAM_QUEUES,adec_pes_pending(),adec_pcm_available(),jbuf_count());
@@ -2119,10 +2121,8 @@ void show_player_run(const JFItem *item, u32 resume_secs,
             }
         }
 
-        if (act == HUD_ACTION_TOGGLE_PAUSE && !live) {
-            const bool automatic=plex && plex_rebuffer.holding();
-            if(automatic) plex_rebuffer.manual_pause(timing_get_us());
-            else ps.paused = !ps.paused;
+        if (act == HUD_ACTION_TOGGLE_PAUSE && !live && !(plex && plex_rebuffer.holding())) {
+            ps.paused = !ps.paused;
             { sys_ppu_thread_t cur_tid = 0;
               sysThreadGetId(&cur_tid);
               char buf[128];
@@ -2151,11 +2151,20 @@ void show_player_run(const JFItem *item, u32 resume_secs,
             // finished moving its burst into the reserve. Only relax the
             // target once both the adapter and downstream queues back up.
             const bool downstream_full=pictures>=jbuf_cap() && !adec_pes_queue_hungry();
-            const bool adapter_full=adapter>=PLEX_STREAM_CAP-PLEX_TS_PACKET;
+            const unsigned adapter_capacity=plex_play_capacity();
+            const bool adapter_full=adapter_capacity && adapter>=adapter_capacity-PLEX_TS_PACKET;
             const unsigned buffered=adapter+(unsigned)queued*TS_PACKET_SIZE;
             reserve=PlexRebuffer::recovery_reserve(reserve,buffered,adapter_full,downstream_full);
             const uint64_t range= session_plan.range_transport ? plex_play_range_coverage() : 0;
-            const bool forward_ready=(uint32_t)range >= range>>32;
+            const bool forward_ready=session_plan.range_transport?
+                (uint32_t)range>=range>>32:adapter>=PLEX_HLS_TARGET;
+            if(!session_plan.range_transport && was_buffering && !plex_play_input_ended() &&
+               now-plex_rebuffer.holding_since>=(u64)PLEX_HLS_REFILL_MS*1000) {
+                magnolia_event(MAG_PLAY_BUFFER,-2,(int)(adapter/1024),PLEX_HLS_TARGET/1024);
+                hls_recovery_timeout=true;
+                user_stopped=true;
+                break;
+            }
             const bool buffering=plex_rebuffer.update(now,!ps.paused,plex_play_input_ended(),
                 buffered,reserve,pictures,
                 pcm>=1024,adapter>=128*1024 && forward_ready);
@@ -2170,7 +2179,19 @@ void show_player_run(const JFItem *item, u32 resume_secs,
                 }
                 magnolia_event(MAG_QUEUE_SAMPLE,queued*TS_PACKET_SIZE/1024,jbuf_count(),adec_pcm_available());
                 if(buffering) player_stats_on_plex_rebuffer();
-                hud_set_banner(buffering?"Buffering Plex video":nullptr,nullptr,buffering?now+1500000:0);
+                next_buffer_feedback=0;
+                if(!buffering) hud_set_banner(nullptr,nullptr,0);
+            }
+            if(buffering && now>=next_buffer_feedback) {
+                const unsigned goal=session_plan.range_transport?(unsigned)(range>>32):PLEX_HLS_TARGET;
+                const unsigned forward=session_plan.range_transport?(uint32_t)range:adapter;
+                char message[48];
+                if(goal && forward<goal)
+                    snprintf(message,sizeof message,"Buffering Plex video (%u%%)",forward*100/goal);
+                else
+                    snprintf(message,sizeof message,"Buffering Plex video");
+                hud_set_banner(message,nullptr,now+1500000);
+                next_buffer_feedback=now+1000000;
             }
             if(audio_clock_valid()) {
                 plex_play_timeline(buffering?PLEX_TIMELINE_BUFFERING:ps.paused?PLEX_TIMELINE_PAUSED:
@@ -2542,7 +2563,10 @@ void show_player_run(const JFItem *item, u32 resume_secs,
         buffering_finish(false);     // quick fade; leaves its last flip pending
         flip_queued = true;
     }
-    if (ps.frame_count == 0 && running && !user_stopped && !s_next_requested &&
+    if(hls_recovery_timeout && running) {
+        show_error("Playback stalled","Plex did not refill the playback buffer in time.");
+        ui_restore_rsx_state();
+    } else if (ps.frame_count == 0 && running && !user_stopped && !s_next_requested &&
         !(plex && plex_choices->retry_https)) {
         // Not one picture reached the screen: without this it just looks
         // like the player gave up and went back to the menu.

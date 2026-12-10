@@ -27,6 +27,12 @@ static size_t truehd_size,dts_core_size;
 enum class LosslessCase { None, Valid, Rejected, Timeout, Missing, CoreOnly, CoreEOF, FullMA, BadSurround, Cancelled };
 static LosslessCase lossless_case;
 static char last_trial_session;
+static bool fail_hls_allocation, incomplete_hls;
+static std::atomic<bool> pause_fill{false}, fill_paused{false};
+extern "C" void *__real_malloc(size_t);
+extern "C" void *__wrap_malloc(size_t size) {
+    return fail_hls_allocation && size==PLEX_HLS_ALLOC?nullptr:__real_malloc(size);
+}
 static bool retry_wide;
 static char wide_session;
 static int original_attempts, server_attempts;
@@ -45,6 +51,7 @@ PlexDiscoveryIO plex_media_http_server_fallback(const PlexLibraryServer *selecte
 }
 PlexDiscoveryIO plex_range_play(const PlexLibraryServer *,const char *,volatile int *,const char *,
     PlexPlayPlan *plan,PlexMediaWrite sink,void *ctx,bool *started,PlexTransportStats *) {
+    assert(plex_play_capacity()==PLEX_STREAM_CAP);
     *started=original_subtitle_missing;
     ++original_attempts;
     if(original_result==PLEX_DISC_IO_OK) {
@@ -100,7 +107,7 @@ extern "C" PlexDiscoveryIO plex_media_fetch(const PlexLibraryServer *server,cons
     volatile int *cancelled,int id,const char *session,PlexPlayPlan *plan,PlexMediaWrite sink,void *ctx,
     PlexPlayDiagnostic *diag,PlexTransportStats *stats) {
     assert(refs==3 && id==9 && strlen(session)==32 && !strcmp(server->token,"mock"));
-    assert(plex_plan_uses_hls(plan));
+    assert(plex_plan_uses_hls(plan) && plex_play_capacity()==PLEX_HLS_TARGET);
     ++server_attempts;
     if(lossless_case!=LosslessCase::None) {
         assert(plan->media_scheme==PLEX_MEDIA_HTTP && !plan->media_ceiling_kbps);
@@ -132,12 +139,12 @@ extern "C" PlexDiscoveryIO plex_media_fetch(const PlexLibraryServer *server,cons
                     // Tests late XLL recognition, not software decoding of XLL.
                     unsigned char xll[188]={0x47,0x01,0x01,0x10,0x64,0x58,0x20,0x25,0x41,0xa2,0x95,0x47};
                     assert(sink(ctx,xll,sizeof xll)==sizeof xll);
-                    assert(stats->startup_segment(1,2000,sizeof xll) && plex_play_ready());
+                    assert(stats->startup_segment(1,2000,sizeof xll) && !plex_play_ready());
                 } else {
                     for(int i=1;i<3;++i) {
                         assert(sink(ctx,null_ts,sizeof null_ts)==sizeof null_ts);
                         assert(stats->startup_segment(i,2000,sizeof null_ts));
-                        assert(plex_play_ready()==(i==2));
+                        assert(!plex_play_ready());
                     }
                 }
                 return PLEX_DISC_IO_OK;
@@ -147,7 +154,7 @@ extern "C" PlexDiscoveryIO plex_media_fetch(const PlexLibraryServer *server,cons
                 return PLEX_DISC_IO_UNSUPPORTED;
             }
             assert(sink(ctx,truehd_ts,truehd_size)==truehd_size);
-            assert(stats->startup_segment(0,2000,truehd_size) && plex_play_ready());
+            assert(stats->startup_segment(0,2000,truehd_size) && !plex_play_ready());
             return PLEX_DISC_IO_OK;
         }
         assert(!plan->copy_audio && plan->max_conversion_channels==6 && session[0]!=last_trial_session);
@@ -160,13 +167,13 @@ extern "C" PlexDiscoveryIO plex_media_fetch(const PlexLibraryServer *server,cons
                 return PLEX_DISC_IO_UNSUPPORTED;
             }
             assert(sink(ctx,surround_ts,surround_size)==surround_size);
-            assert(stats->startup_segment(0,2000,surround_size) && plex_play_ready());
+            assert(stats->startup_segment(0,2000,surround_size) && !plex_play_ready());
             return PLEX_DISC_IO_OK;
         }
         assert(stats->hls_audio_attempt==PLEX_HLS_AUDIO_AAC && lossless_case==LosslessCase::BadSurround);
         assert(plan->audio==PLEX_CODEC_AAC && plan->channels==2);
         assert(sink(ctx,fixture,fixture_size)==fixture_size);
-        assert(stats->startup_segment(0,2000,fixture_size) && plex_play_ready());
+        assert(stats->startup_segment(0,2000,fixture_size) && !plex_play_ready());
         return PLEX_DISC_IO_OK;
     }
     if(retry_wide) {
@@ -190,7 +197,7 @@ extern "C" PlexDiscoveryIO plex_media_fetch(const PlexLibraryServer *server,cons
         plan->channels=6;
         assert(surround_size<PLEX_STREAM_CAP/2 && sink(ctx,surround_ts,surround_size)==surround_size);
         assert(!plex_play_ready() && stats->startup_segment(0,2000,surround_size));
-        assert(plex_play_ready());
+        assert(!plex_play_ready());
         return PLEX_DISC_IO_OK;
     }
     if(reject_delegation && plan->media_scheme==PLEX_MEDIA_HTTP) {
@@ -218,9 +225,18 @@ extern "C" PlexDiscoveryIO plex_media_fetch(const PlexLibraryServer *server,cons
                 return __atomic_load_n(cancelled,__ATOMIC_ACQUIRE)?PLEX_DISC_IO_CANCELLED:PLEX_DISC_IO_FAILED;
             }
             bytes_written.fetch_add((unsigned)n);
+            if(pause_fill && bytes_written.load()>=PLEX_HLS_TARGET/2) {
+                fill_paused=true;
+                while(pause_fill && !__atomic_load_n(cancelled,__ATOMIC_ACQUIRE))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
             cursor+=n;
         }
-    } while(flood || (delay_cleanup && bytes_written.load()<PLEX_STREAM_CAP/2));
+    } while(flood || (delay_cleanup && bytes_written.load()<PLEX_HLS_TARGET));
+    if(incomplete_hls) {
+        assert(sink(ctx,fixture,PLEX_TS_PACKET-1)==PLEX_TS_PACKET-1);
+        return PLEX_DISC_IO_RESPONSE;
+    }
     if(delay_cleanup) {
         __atomic_store_n(&stats->input_complete,1,__ATOMIC_RELEASE);
         __atomic_store_n(&stats->input_done,1,__ATOMIC_RELEASE);
@@ -284,14 +300,22 @@ int main(int argc,char **argv) {
     wait(plex_play_reap);
     assert(plex_play_result()==PLEX_DISC_IO_OK && joins==1 && plex_play_input_complete());
     // A library request can defer the next start after the old worker was joined.
-    assert(!plex_play_active() && !plex_play_ready());
+    assert(!plex_play_active() && !plex_play_ready() && !plex_play_capacity());
 
     flood=true;
     bytes_written.store(0);
+    pause_fill=true;
     assert(plex_play_start(server,9,plan));
-    wait([](){ return bytes_written.load()>PLEX_STREAM_CAP-512; });
+    wait([](){return fill_paused.load();});
+    assert(!plex_play_ready() && plex_play_buffered()<PLEX_HLS_TARGET);
+    pause_fill=false;
+    wait(plex_play_ready);
+    assert(plex_play_buffered()==PLEX_HLS_TARGET && plex_play_capacity()==PLEX_HLS_TARGET);
     assert(!plex_play_reap());
-    assert(bytes_written.load()<=PLEX_STREAM_CAP);
+    assert(bytes_written.load()<PLEX_HLS_TARGET+PLEX_TS_PACKET);
+    const auto full_bytes=bytes_written.load();
+    assert(plex_play_read_packets(batch,32)==32);
+    wait([&](){return bytes_written.load()>full_bytes;});
     plex_play_cancel();
     wait(plex_play_reap);
     assert(!plex_play_active() && plex_play_result()==PLEX_DISC_IO_CANCELLED && joins==2 &&
@@ -309,7 +333,7 @@ int main(int argc,char **argv) {
         while((rd=plex_play_read_packets(batch,32))>0) drained+=rd*PLEX_TS_PACKET;
         return rd<0;
     });
-    assert(drained==bytes_written.load() && drained>=PLEX_STREAM_CAP/2 &&
+    assert(drained==bytes_written.load() && drained>=PLEX_HLS_TARGET &&
         plex_play_input_complete() && !plex_play_reap());
     release_cleanup.store(true);
     wait(plex_play_reap);
@@ -532,5 +556,18 @@ int main(int argc,char **argv) {
             assert(server_attempts==before+2 && delivered.codec==PLEX_CODEC_EAC3 && delivered.channels==6);
     }
     lossless_case=LosslessCase::None;
+    plan={};
+    plan.mode=PLEX_PLAN_VIDEO; plan.audio=PLEX_CODEC_AAC;
+    plan.width=864; plan.height=480; plan.fps=30; plan.channels=2;
+    fail_hls_allocation=true;
+    assert(plex_play_start(server,9,plan));
+    wait(plex_play_reap);
+    assert(plex_play_diagnostic().reason==PLEX_REASON_BUFFER_MEMORY && !plex_play_capacity());
+    fail_hls_allocation=false;
+    incomplete_hls=true;
+    assert(plex_play_start(server,9,plan));
+    wait(plex_play_reap);
+    assert(plex_play_result()==PLEX_DISC_IO_RESPONSE && !plex_play_input_complete() && !plex_play_capacity());
+    incomplete_hls=false;
     puts("Plex playback worker: format gate, backpressure, cancellation, EOF and timeline termination passed");
 }

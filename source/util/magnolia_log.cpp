@@ -32,7 +32,7 @@ const char *const names[]={"start." MAGNOLIA_VERSION,"storage","auth","server","
     "audio.clock","audio.drain","subtitle.context","subtitle.origin",
     "subtitle.timing","subtitle.cue","subtitle.sync","hls.phase","hls.segment",
     "hls.cleanup","subtitle.delivery","play.gate","hls.probe","video.geometry","range.startup","range.request","range.subtitle",
-    "hls.policy","hls.video","hls.decision","hls.payload","hls.audio.retry","range.cache","range.close","range.memory","range.cancel"};
+    "hls.policy","hls.video","hls.decision","hls.payload","hls.audio.retry","range.cache","range.close","range.memory","play.cancel","play.buffer"};
 }
 extern "C" void magnolia_audio_decision(int codec,int action,int result) {
     magnolia_event(MAG_AUDIO_DECISION,codec,action,result);

@@ -47,7 +47,8 @@ struct View {
     PlexTrackPicker tracks;
     int next_episode_offset, next_episode_pages;
     PlexLibraryItem next_episode;
-    bool has_detail, landscape, cached_page, plan_low_bitrate, play_again;
+    bool has_detail, landscape, cached_page, play_again;
+    PlexBitrateMode plan_bitrate_mode;
     int focus, top, scroll, synopsis, synopsis_limit, settle;
     PlexDiscoveryIO error;
     char title[192];
@@ -72,8 +73,8 @@ static bool play_https_only;
 static bool play_pcm_only, play_skip_core;
 static bool play_transition;
 static bool play_http_consent_pending;
-static PlexArtKey http_consent_key,low_bitrate_key;
-static bool low_bitrate,low_bitrate_draft;
+static PlexArtKey http_consent_key,bitrate_mode_key;
+static PlexBitrateMode bitrate_mode,bitrate_mode_draft;
 static PlexPlayerChoices play_choices;
 static bool subtitle_pending;
 static char *play_subtitle;
@@ -90,7 +91,7 @@ static int settings_row;
 enum SettingsTab { SETTINGS_PLAYBACK, SETTINGS_SUBTITLES, SETTINGS_DISPLAY, SETTINGS_STORAGE, SETTINGS_ACCOUNT };
 static const char *const settings_tabs[]={"Playback","Subtitles","Display","Storage","Account"};
 static constexpr int settings_first[]={0,7,10,11,12,15};
-static bool settings_pending() { return settings_dirty || low_bitrate_draft!=low_bitrate; }
+static bool settings_pending() { return settings_dirty || bitrate_mode_draft!=bitrate_mode; }
 static bool settings_row_visible(int row) {
     if(row==4) return settings_draft.bitstream && settings_draft.optical;
     if(row==5) return settings_draft.bitstream && settings_draft.optical && settings_draft.encode;
@@ -221,9 +222,9 @@ bool ui_plex_library_open() {
     crypto_wipe(fingerprint,sizeof fingerprint);
     const char saved=plex_http_choice_read(MAGNOLIA_SETTINGS,http_consent_key.bytes);
     server.http_consent=saved=='Y'?PLEX_HTTP_ALLOW:saved=='N'?PLEX_HTTP_DENY:PLEX_HTTP_ASK;
-    crypto_blake2b(low_bitrate_key.bytes,sizeof low_bitrate_key.bytes,
+    crypto_blake2b(bitrate_mode_key.bytes,sizeof bitrate_mode_key.bytes,
         reinterpret_cast<const unsigned char *>(server.identifier),strlen(server.identifier));
-    low_bitrate=plex_low_bitrate_read(MAGNOLIA_SETTINGS,low_bitrate_key.bytes);
+    bitrate_mode=plex_bitrate_read(MAGNOLIA_SETTINGS,bitrate_mode_key.bytes);
     play_error=PLEX_DISC_IO_OK;
     home_focus=0;
     home_shelf=-1;
@@ -527,10 +528,10 @@ static void settings_controls() {
                 if(settings_draft.safe_area_steps>=0)
                     overscan_set_frac(settings_draft.safe_area_steps*OVERSCAN_STEP_FRAC);
             }
-            if(settings_saved && low_bitrate_draft!=low_bitrate) {
-                settings_saved=plex_low_bitrate_write(MAGNOLIA_SETTINGS,low_bitrate_key.bytes,low_bitrate_draft);
+            if(settings_saved && bitrate_mode_draft!=bitrate_mode) {
+                settings_saved=plex_bitrate_write(MAGNOLIA_SETTINGS,bitrate_mode_key.bytes,bitrate_mode_draft);
                 if(settings_saved) {
-                    low_bitrate=low_bitrate_draft;
+                    bitrate_mode=bitrate_mode_draft;
                     grid_plan_id=0;
                 }
             }
@@ -567,7 +568,13 @@ static void settings_controls() {
     case 4: settings_draft.encode=!settings_draft.encode; break;
     case 5: settings_draft.dts_encoder=!settings_draft.dts_encoder; break;
     case 6:
-        low_bitrate_draft=!low_bitrate_draft;
+        {
+            // The on-screen order differs from the stored Standard=0 default.
+            const int index=bitrate_mode_draft==PLEX_BITRATE_LOW?0:
+                bitrate_mode_draft==PLEX_BITRATE_STANDARD?1:2;
+            const PlexBitrateMode modes[]={PLEX_BITRATE_LOW,PLEX_BITRATE_STANDARD,PLEX_BITRATE_UNLIMITED};
+            bitrate_mode_draft=modes[(index+change+3)%3];
+        }
         settings_saved=true;
         return;
     case 7: settings_draft.subtitle_size=(settings_draft.subtitle_size+change+3)%3; break;
@@ -677,7 +684,7 @@ static PlexTrackPreference playback_preference() {
 
 static void display_choice(View &v,const PlexMediaChoice &choice) {
     v.plan=choice.plan;
-    v.plan_low_bitrate=low_bitrate;
+    v.plan_bitrate_mode=bitrate_mode;
     v.subtitle_count=v.audio_count=0;
     v.subtitle_choice=choice.subtitle;
     v.audio_choice=choice.audio;
@@ -754,7 +761,7 @@ static bool playback_tick(bool input,const PlexLibraryResult *result) {
         const int duration=item?item->duration:0;
         auto preference=playback_preference();
         auto choice=plex_choose_item(v.parts.get(),v.part_count,display_height,crt,
-            use_http?PLEX_MEDIA_HTTP:PLEX_MEDIA_HTTPS,play_offset_ms,duration,play_locked_media,low_bitrate,preference);
+            use_http?PLEX_MEDIA_HTTP:PLEX_MEDIA_HTTPS,play_offset_ms,duration,play_locked_media,bitrate_mode,preference);
         if(choice.entry<0) {
             play_requested=false;
             play_error=PLEX_DISC_IO_UNSUPPORTED;
@@ -797,7 +804,7 @@ static bool playback_tick(bool input,const PlexLibraryResult *result) {
         play_https_reselect=false;
         if(use_http) {
             const auto fallback=plex_choose_item(v.parts.get(),v.part_count,display_height,crt,
-                PLEX_MEDIA_HTTPS,play_offset_ms,duration,-1,low_bitrate,preference);
+                PLEX_MEDIA_HTTPS,play_offset_ms,duration,-1,bitrate_mode,preference);
             if(fallback.entry==choice.entry && fallback.audio==choice.audio && fallback.subtitle==choice.subtitle)
                 https=fallback.plan;
             else play_https_reselect=fallback.entry>=0;
@@ -1035,7 +1042,7 @@ static void open_settings() {
     settings_saved=true;
     settings_dirty=false;
     settings_draft=plex_settings;
-    low_bitrate_draft=low_bitrate;
+    bitrate_mode_draft=bitrate_mode;
 }
 
 static void open_search(bool fallback) {
@@ -1352,7 +1359,7 @@ void ui_plex_library_tick(bool input) {
                 const bool crt=display_par_num && display_par_den &&
                     (uint64_t)display_width*display_par_num*2<(uint64_t)display_height*display_par_den*3;
                 grid_plan=plex_choose_media_plan(result->parts,result->part_count,display_height,
-                    crt,plex_media_http_available(&server)?PLEX_MEDIA_HTTP:PLEX_MEDIA_HTTPS,low_bitrate);
+                    crt,plex_media_http_available(&server)?PLEX_MEDIA_HTTP:PLEX_MEDIA_HTTPS,bitrate_mode);
                 for(int i=0;i<result->part_count;++i)
                     if(result->parts[i].part_id==grid_plan.part_id) {
                         const auto &version=result->parts[i];
@@ -1475,11 +1482,11 @@ void ui_plex_library_tick(bool input) {
             const int resume=play_after_audio?play_offset_ms:
                 plex_playback_start_ms(v.detail.resume,v.detail.duration,v.play_again);
             auto choice=plex_choose_item(v.parts.get(),v.part_count,display_height,crt,scheme,
-                resume,v.detail.duration,play_after_audio?play_media_index:-1,low_bitrate,
+                resume,v.detail.duration,play_after_audio?play_media_index:-1,bitrate_mode,
                 play_after_audio?playback_preference():PlexTrackPreference{});
             if(choice.entry<0 && resume>0 && !play_after_audio)
                 choice=plex_choose_item(v.parts.get(),v.part_count,display_height,crt,scheme,
-                    0,v.detail.duration,-1,low_bitrate,PlexTrackPreference{});
+                    0,v.detail.duration,-1,bitrate_mode,PlexTrackPreference{});
             display_choice(v,choice);
             v.has_detail=true;
             if(play_after_audio) {
@@ -1919,7 +1926,7 @@ static void draw_track_picker(const View &v) {
             text(left,text_y(81),width,range,15,Velvet::secondary,false,true);
         }
     }
-    if(v.plan_low_bitrate!=low_bitrate)
+    if(v.plan_bitrate_mode!=bitrate_mode)
         text(text_x(5),text_y(90),sw()*90/100,"Track availability is checked when playback starts.",17,Velvet::secondary);
     else if(counts[1]<=v.subtitle_count)
         text(text_x(5),text_y(90),sw()*90/100,
@@ -1931,13 +1938,24 @@ static void draw_track_picker(const View &v) {
 static const char *playback_preparing_label() {
     if(subtitle_pending) return "Loading selected subtitles";
     if(!plex_play_active()) return "Preparing playback";
-    switch(plex_play_startup_stage()) {
+    const auto stage=plex_play_startup_stage();
+    switch(stage) {
     case PLEX_STAGE_DECISION: return "Checking playback with Plex";
     case PLEX_STAGE_START: return "Waiting for Plex playlist";
     case PLEX_STAGE_PLAYLIST: return "Waiting for available Plex segments";
     case PLEX_STAGE_SEGMENT: return "Reading and checking Plex segments";
-    case PLEX_STAGE_ORIGINAL: return "Opening original media";
-    case PLEX_STAGE_FORMAT: return "Buffering video";
+    case PLEX_STAGE_ORIGINAL:
+    case PLEX_STAGE_FORMAT: {
+        static char status[48];
+        const uint64_t range=plex_play_range_coverage();
+        if(!range && stage==PLEX_STAGE_ORIGINAL) return "Opening original media";
+        const unsigned target=range?(unsigned)(range>>32):plex_play_capacity();
+        const unsigned buffered=range?(uint32_t)range:plex_play_buffered();
+        if(!target) return "Buffering video";
+        const unsigned percent=buffered>=target?100:buffered*100/target;
+        snprintf(status,sizeof status,"Buffering video (%u%%)",percent);
+        return status;
+    }
     default: return "Preparing playback";
     }
 }
@@ -2003,7 +2021,7 @@ static void draw_detail(View &v) {
         last_header+=6;
         detail_text(last_header,formats,20,Velvet::secondary);
     }
-    if(v.plan.mode && v.plan_low_bitrate==low_bitrate) {
+    if(v.plan.mode && v.plan_bitrate_mode==bitrate_mode) {
         char target[144];
         const auto &p=v.plan;
         const bool range_first=p.original_audio!=0;
@@ -2046,7 +2064,7 @@ static void draw_detail(View &v) {
         const PlexPlayPlan &plan=v.plan;
         char line[192];
         if(!plan.mode) snprintf(line,sizeof line,"Playback unavailable: no usable version");
-        else if(v.plan_low_bitrate!=low_bitrate)
+        else if(v.plan_bitrate_mode!=bitrate_mode)
             snprintf(line,sizeof line,"Playback will be replanned at start");
         else snprintf(line,sizeof line,"%s",
             plan.original_audio?"Planned: Direct Play":plan.mode==PLEX_PLAN_REMUX?"Planned: Direct Stream":
@@ -2092,6 +2110,8 @@ static void draw_detail(View &v) {
             case PLEX_REASON_SUBTITLE: reason="PMS attempted prohibited subtitle burn-in"; break;
             case PLEX_REASON_HLS_BUDGET: reason="Plex did not deliver enough playable video in time"; break;
             case PLEX_REASON_HLS_SEGMENT: reason="Plex returned an empty or invalid TS segment"; break;
+            case PLEX_REASON_HLS_BUFFER: reason="Plex could not fill the video buffer in time"; break;
+            case PLEX_REASON_BUFFER_MEMORY: reason="PS3 memory is insufficient for the playback buffer"; break;
             case PLEX_REASON_HLS_INIT: reason="Plex stream is missing compatible video or audio initialization"; break;
             default:
                 if(play_error==PLEX_DISC_IO_TLS) reason="TLS verification failed";
@@ -2292,7 +2312,7 @@ void ui_plex_library_draw() {
         drawRect(left,layout.y(27),right-left,1,Velvet::border);
         const char *names[]={"Audio Bitstream","Auto Frame Rate Switching",
             settings_draft.bitstream?"Audio Output":"PCM Channels","Playback Statistics",
-            "Encode unsupported formats","Encoder Format","Low Bitrate Mode","Subtitle Size","Subtitle Delay","Subtitle Search Language",
+            "Encode unsupported formats","Encoder Format","Bitrate Mode","Subtitle Size","Subtitle Delay","Subtitle Search Language",
             "Screen Safe Area","Cache and library controls","Change Server","Sign Out","About Magnolia"};
         const char *sizes[]={"Small","Medium","Large"};
         char delay[24], safe_area[24];
@@ -2303,7 +2323,8 @@ void ui_plex_library_draw() {
         const char *values[]={settings_draft.bitstream?"On":"Off",settings_draft.auto_24hz?"On":"Off",
             settings_draft.bitstream?(settings_draft.optical?"Optical":"HDMI"):(settings_draft.stereo?"Stereo":"Auto"),
             settings_draft.advanced?"Advanced":settings_draft.stats?"Basic":"Off",
-            settings_draft.encode?"On":"Off",settings_draft.dts_encoder?"DTS":"Dolby Digital",low_bitrate_draft?"On":"Off",
+            settings_draft.encode?"On":"Off",settings_draft.dts_encoder?"DTS":"Dolby Digital",bitrate_mode_draft==PLEX_BITRATE_LOW?"Low":
+                bitrate_mode_draft==PLEX_BITRATE_UNLIMITED?"Unlimited":"Standard",
             sizes[settings_draft.subtitle_size],delay,plex_subtitle_languages[settings_draft.subtitle_language],
             safe_area,"","","",""};
         const int first=settings_first[settings_tab];
@@ -2327,14 +2348,17 @@ void ui_plex_library_draw() {
             text(layout.x(65),y,layout.x(90)-layout.x(65),values[i],22,
                  active?Velvet::focus:Velvet::secondary,active,true);
         }
-        static const char *const descriptions[]={
+        const char *const descriptions[]={
             "Send compatible compressed audio to your receiver.",
             "Match the display refresh rate to the video when supported.",
             "Choose HDMI or Optical for bitstream, or how PCM channels are output.",
             "Choose the amount of playback information shown on screen.",
             "Encode eligible multichannel audio for an optical receiver.",
             "Choose the compressed format used for optical encoding.",
-            "HTTP: 4 Mb/s video target. HTTPS: 5 Mb/s total.",
+            bitrate_mode_draft==PLEX_BITRATE_LOW?"Optimized for slower connections.":
+                bitrate_mode_draft==PLEX_BITRATE_UNLIMITED?
+                "Removes HTTP bitrate limits. High bitrate media may cause buffering or playback instability.":
+                "Recommended balance of quality and playback stability.",
             "Set how large subtitles appear during playback.",
             "Advance or delay subtitles during playback.",
             "Choose the default language for finding new subtitles.",
@@ -2346,8 +2370,14 @@ void ui_plex_library_draw() {
         };
         static_assert(sizeof descriptions/sizeof *descriptions==sizeof names/sizeof *names,
                       "Settings descriptions must match the existing rows");
-        if(!settings_pending() && !settings_signout_confirm)
-            text(left,layout.y(82),right-left,descriptions[settings_row],18,Velvet::secondary);
+        if(!settings_pending() && !settings_signout_confirm) {
+            const char *description=descriptions[settings_row];
+            if(settings_row==6 && bitrate_mode_draft==PLEX_BITRATE_UNLIMITED) {
+                text(left,layout.y(80),right-left,"Removes HTTP bitrate limits.",18,Velvet::secondary);
+                text(left,layout.y(86),right-left,"High bitrate media may cause buffering or playback instability.",
+                     18,Velvet::secondary);
+            } else text(left,layout.y(82),right-left,description,18,Velvet::secondary);
+        }
         drawRect(left,layout.y(92),right-left,1,Velvet::border);
         text(layout.x(80),layout.y(95),right-layout.x(80),MAGNOLIA_VERSION,16,
              Velvet::secondary,false,true);

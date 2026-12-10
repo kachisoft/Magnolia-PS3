@@ -7,11 +7,20 @@ extern "C" {
 #endif
 #define PLEX_TS_PACKET 188
 #define PLEX_STREAM_CAP (1024u*1024u)
+#define PLEX_HLS_ALLOC (12u*1024u*1024u)
+#define PLEX_HLS_TARGET (PLEX_HLS_ALLOC/PLEX_TS_PACKET*PLEX_TS_PACKET)
+#define PLEX_HLS_REFILL_MS 120000u
 #define PLEX_TS_PREFIX (512u*1024u)
 typedef struct {
     unsigned read_pos, write_pos;
-    unsigned char bytes[PLEX_STREAM_CAP];
+    unsigned char *bytes;
+    size_t capacity;
 } PlexStreamRing;
+/* Configure and release only while there is no consumer or producer. */
+int plex_ring_allocate(PlexStreamRing *ring,size_t allocation,size_t capacity);
+void plex_ring_reset(PlexStreamRing *ring);
+void plex_ring_release(PlexStreamRing *ring);
+size_t plex_ring_capacity(const PlexStreamRing *ring);
 size_t plex_ring_size(const PlexStreamRing *ring);
 size_t plex_ring_put(PlexStreamRing *ring,const void *data,size_t size);
 int plex_ring_get(PlexStreamRing *ring,void *out,size_t size);

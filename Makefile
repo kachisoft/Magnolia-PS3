@@ -96,7 +96,7 @@ adec_truehd.o: CFLAGS += -O3
 adec_dts.o:    CFLAGS += -O3
 adec_aac.o:    CXXFLAGS += -I$(PORTLIBS)/include
 plex_https.o: CFLAGS += -I$(PORTLIBS)/include
-PLEX_RANGE_WINDOWS ?= 6
+PLEX_RANGE_WINDOWS ?= 12
 plex_range_cache.o plex_pms_probe.o: CFLAGS += -DPLEX_RANGE_WINDOWS=$(PLEX_RANGE_WINDOWS)
 plex_pms_probe.o: CFLAGS += -I$(PORTLIBS)/include
 

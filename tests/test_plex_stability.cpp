@@ -1,5 +1,6 @@
 #include "magnolia_paths.h"
 #include "plex_rebuffer.h"
+#include "../source/api/plex_playback.h"
 #include "plex_settings.h"
 #include "native_audio_policy.h"
 #include "vquality.h"
@@ -187,11 +188,26 @@ int main() {
     assert(unlink((choice_path+"01"+std::string(62,'0')).c_str())==0);
     uint8_t low_a[32]={},low_b[32]={};
     low_b[0]=1;
-    assert(!plex_low_bitrate_read(dir,low_a) && !plex_low_bitrate_read(dir,low_b));
-    assert(plex_low_bitrate_write(dir,low_a,true) && plex_low_bitrate_read(dir,low_a));
-    assert(!plex_low_bitrate_read(dir,low_b) && plex_low_bitrate_write(dir,low_b,true));
-    assert(plex_low_bitrate_write(dir,low_a,false) && !plex_low_bitrate_read(dir,low_a));
-    assert(plex_low_bitrate_read(dir,low_b) && plex_low_bitrate_write(dir,low_b,false));
+    assert(plex_bitrate_read(dir,low_a)==PLEX_BITRATE_STANDARD);
+    assert(plex_bitrate_read(dir,low_b)==PLEX_BITRATE_STANDARD);
+    assert(plex_bitrate_write(dir,low_a,PLEX_BITRATE_LOW));
+    assert(plex_bitrate_write(dir,low_b,PLEX_BITRATE_UNLIMITED));
+    assert(plex_bitrate_read(dir,low_a)==PLEX_BITRATE_LOW);
+    assert(plex_bitrate_read(dir,low_b)==PLEX_BITRATE_UNLIMITED);
+    assert(plex_bitrate_write(dir,low_a,PLEX_BITRATE_STANDARD));
+    assert(plex_bitrate_read(dir,low_a)==PLEX_BITRATE_STANDARD);
+    const std::string bad_mode=std::string(dir)+"/bitrate-"+std::string(64,'0');
+    FILE *invalid=fopen(bad_mode.c_str(),"w");
+    assert(invalid && fputs("3",invalid)>=0 && fclose(invalid)==0);
+    uint8_t zero[32]={};
+    assert(plex_bitrate_read(dir,zero)==PLEX_BITRATE_STANDARD);
+    assert(unlink(bad_mode.c_str())==0);
+    assert(unlink((std::string(dir)+"/bitrate-01"+std::string(62,'0')).c_str())==0);
+    const auto obsolete=std::string(dir)+"/low-bitrate-"+std::string(64,'0');
+    FILE *old=fopen(obsolete.c_str(),"w");
+    assert(old && fclose(old)==0);
+    assert(plex_bitrate_read(dir,zero)==PLEX_BITRATE_STANDARD && unlink(obsolete.c_str())==0);
+
     assert(unlink(path.c_str())==0 && rmdir(dir)==0);
 
     PlexRebuffer buffer;
@@ -224,6 +240,19 @@ int main() {
     assert(cache_gate.update(14200000,true,false,0,target,0));
     assert(cache_gate.update(17400000,false,false,target,target,8,true,false));
     assert(!cache_gate.update(17500000,false,false,target,target,8,true,true));
+    PlexRebuffer hls_gate;
+    const auto hls_recovery=[&](uint64_t time,bool playing,bool eof,unsigned input,int pictures,bool pcm) {
+        return hls_gate.update(time,playing,eof,input,target,pictures,pcm,input>=PLEX_HLS_TARGET);
+    };
+    assert(!hls_recovery(14000000,true,false,0,0,false));
+    assert(hls_recovery(14200000,true,false,0,0,false));
+    assert(hls_recovery(15200000,false,false,PLEX_HLS_TARGET-PLEX_TS_PACKET,8,true));
+    assert(hls_recovery(15300000,false,false,PLEX_HLS_TARGET,1,true));
+    assert(hls_recovery(15400000,false,false,PLEX_HLS_TARGET,8,false));
+    assert(!hls_recovery(15500000,false,false,PLEX_HLS_TARGET,8,true));
+    assert(!hls_recovery(17000000,true,false,0,0,false));
+    assert(hls_recovery(17200000,true,false,0,0,false));
+    assert(!hls_recovery(17300000,false,true,0,0,false));
 
     assert(!range.update(16000000,true,false,0,target,0));
     assert(range.update(16200000,true,false,0,target,0));

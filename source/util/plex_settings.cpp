@@ -271,32 +271,60 @@ bool plex_http_choice_write(const char *dir,const uint8_t key[32],char choice) {
     return false;
 }
 
-// An empty marker represents On. Creation and removal each change one
-// directory entry, so switching the policy never needs to overwrite a file.
-bool plex_low_bitrate_read(const char *dir,const uint8_t key[32]) {
-    char path[256],byte;
+static PlexBitrateMode read_bitrate(const char *path, bool &missing) {
     SettingsFile file;
-    if(!server_setting_path(path,dir,"low-bitrate-",key) || open_file(path,false,&file)) return false;
-    size_t got=0;
-    const int rc=read_file(file,&byte,1,&got);
+    int rc=open_file(path,false,&file);
+    missing=error_kind(rc)==ENOENT;
+    if(rc) return PLEX_BITRATE_STANDARD;
+    char data[2];
+    size_t read=0;
+    rc=read_file(file,data,sizeof data,&read);
     const int closed=close_file(file);
-    return !rc && !closed && got==0;
+    if(rc || closed || read!=1 || data[0]<'0' || data[0]>'2') return PLEX_BITRATE_STANDARD;
+    return static_cast<PlexBitrateMode>(data[0]-'0');
 }
-bool plex_low_bitrate_write(const char *dir,const uint8_t key[32],bool enabled) {
+
+PlexBitrateMode plex_bitrate_read(const char *dir,const uint8_t key[32]) {
     char path[256];
-    if(!server_setting_path(path,dir,"low-bitrate-",key)) return false;
-    if(!enabled) {
-        const int rc=remove_file(path);
-        return !rc || error_kind(rc)==ENOENT;
-    }
+    bool missing=false;
+    if(!server_setting_path(path,dir,"bitrate-",key)) return PLEX_BITRATE_STANDARD;
+    const auto value=read_bitrate(path,missing);
+    if(!missing || !server_setting_path(path,dir,"bitrate-prev-",key)) return value;
+    return read_bitrate(path,missing);
+}
+
+bool plex_bitrate_write(const char *dir,const uint8_t key[32],PlexBitrateMode mode) {
+    char path[256], temporary[256], previous[256];
+    if(mode<PLEX_BITRATE_STANDARD || mode>PLEX_BITRATE_UNLIMITED ||
+       !server_setting_path(path,dir,"bitrate-",key) ||
+       !server_setting_path(temporary,dir,"bitrate-new-",key) ||
+       !server_setting_path(previous,dir,"bitrate-prev-",key)) return false;
     const int dir_result=mkdir_dir(dir);
     if(dir_result && error_kind(dir_result)!=EEXIST) return false;
+    const int removed=remove_file(temporary);
+    if(removed && error_kind(removed)!=ENOENT) return false;
     SettingsFile file;
-    const int rc=open_file(path,true,&file);
-    if(rc) return error_kind(rc)==EEXIST && plex_low_bitrate_read(dir,key);
-    const int synced=sync_file(file);
+    if(open_file(temporary,true,&file)) return false;
+    const char data=(char)('0'+mode);
+    size_t sent=0;
+    int rc=write_file(file,&data,1,&sent);
+    if(!rc && sent==1) rc=sync_file(file);
     const int closed=close_file(file);
-    if(!synced && !closed) return true;
-    remove_file(path);
+    if(!rc && !closed && sent==1) {
+        rc=move_file(temporary,path);
+        if(error_kind(rc)==EEXIST) {
+            rc=remove_file(previous);
+            if(!rc || error_kind(rc)==ENOENT) rc=move_file(path,previous);
+            if(!rc) {
+                rc=move_file(temporary,path);
+                if(rc) move_file(previous,path);
+            }
+        }
+        if(!rc) {
+            remove_file(previous);
+            return true;
+        }
+    }
+    remove_file(temporary);
     return false;
 }

@@ -1,6 +1,6 @@
 <img src="assets/branding/magnolia-ui.png" alt="Magnolia logo" width="160">
 
-# Magnolia PS3
+# Magnolia for PS3
 
 **TL;DR: I wanted to watch Plex on my CRT TV, so I made this.**
 

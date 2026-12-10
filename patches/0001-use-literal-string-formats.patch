@@ -1,0 +1,89 @@
+diff --git a/source/local/lfs.cpp b/source/local/lfs.cpp
+index 124d6a4..c7336e0 100644
+--- a/source/local/lfs.cpp
++++ b/source/local/lfs.cpp
+@@ -128 +128 @@ int lfs_drives(lfs_drive *out, int max) {
+-        snprintf(d->label, sizeof d->label, TR("Internal disk"));
++        snprintf(d->label, sizeof d->label, "%s", TR("Internal disk"));
+diff --git a/source/local/local_music.c b/source/local/local_music.c
+index a5eb874..2a842d0 100644
+--- a/source/local/local_music.c
++++ b/source/local/local_music.c
+@@ -129 +129 @@ void lm_album_artist(const LmTrack *t, int n, char *out, int cap) {
+-    else snprintf(out, (size_t)cap, TR("Various Artists"));
++    else snprintf(out, (size_t)cap, "%s", TR("Various Artists"));
+diff --git a/source/local/local_names.c b/source/local/local_names.c
+index 9f40fb7..d27291b 100644
+--- a/source/local/local_names.c
++++ b/source/local/local_names.c
+@@ -134 +134 @@ void local_format_duration(uint32_t secs, char *out, int cap) {
+-    if (secs < 60) { snprintf(out, (size_t)cap, TR("under a minute")); return; }
++    if (secs < 60) { snprintf(out, (size_t)cap, "%s", TR("under a minute")); return; }
+diff --git a/source/local/local_probe.cpp b/source/local/local_probe.cpp
+index a808679..20b56f5 100644
+--- a/source/local/local_probe.cpp
++++ b/source/local/local_probe.cpp
+@@ -160 +160 @@ static void probe_tracks(const MkvFile &f, LocalInfo *o) {
+-        snprintf(o->video_desc, sizeof o->video_desc, TR("No video"));
++        snprintf(o->video_desc, sizeof o->video_desc, "%s", TR("No video"));
+@@ -404 +404 @@ static bool probe_ts(LocalReadAt rd, void *ctx, uint64_t size, bool m2ts, LocalI
+-        snprintf(o->video_desc, sizeof o->video_desc, TR("No video"));
++        snprintf(o->video_desc, sizeof o->video_desc, "%s", TR("No video"));
+@@ -566 +566 @@ bool local_can_play(const LocalInfo *info, const LocalAudioPrefs *prefs, char *w
+-        snprintf(m, sizeof m, TR("This file has no sound track."));
++        snprintf(m, sizeof m, "%s", TR("This file has no sound track."));
+diff --git a/source/offline/dl_ui.cpp b/source/offline/dl_ui.cpp
+index 372b60d..d2e8c69 100644
+--- a/source/offline/dl_ui.cpp
++++ b/source/offline/dl_ui.cpp
+@@ -47 +47 @@ void dl_ui_item_label(const DlStatus *st, bool can_download,
+-    if (!cx->ready)   { snprintf(out, (size_t)cap, TR("Downloads unavailable")); return; }
++    if (!cx->ready)   { snprintf(out, (size_t)cap, "%s", TR("Downloads unavailable")); return; }
+@@ -55,4 +55,4 @@ void dl_ui_item_label(const DlStatus *st, bool can_download,
+-        if (cx->auth_held)           snprintf(out, (size_t)cap, TR("Queued (sign in)"));
+-        else if (cx->playback_block) snprintf(out, (size_t)cap, TR("Queued (streaming)"));
+-        else if (st->retry_in_ms)    snprintf(out, (size_t)cap, TR("Retrying..."));
+-        else                         snprintf(out, (size_t)cap, TR("Queued"));
++        if (cx->auth_held)           snprintf(out, (size_t)cap, "%s", TR("Queued (sign in)"));
++        else if (cx->playback_block) snprintf(out, (size_t)cap, "%s", TR("Queued (streaming)"));
++        else if (st->retry_in_ms)    snprintf(out, (size_t)cap, "%s", TR("Retrying..."));
++        else                         snprintf(out, (size_t)cap, "%s", TR("Queued"));
+@@ -62 +62 @@ void dl_ui_item_label(const DlStatus *st, bool can_download,
+-        else          snprintf(out, (size_t)cap, TR("Downloading"));
++        else          snprintf(out, (size_t)cap, "%s", TR("Downloading"));
+@@ -66 +66 @@ void dl_ui_item_label(const DlStatus *st, bool can_download,
+-        else          snprintf(out, (size_t)cap, TR("Paused"));
++        else          snprintf(out, (size_t)cap, "%s", TR("Paused"));
+@@ -68 +68 @@ void dl_ui_item_label(const DlStatus *st, bool can_download,
+-    case DL_COMPLETED: snprintf(out, (size_t)cap, TR("Play offline")); break;
++    case DL_COMPLETED: snprintf(out, (size_t)cap, "%s", TR("Play offline")); break;
+@@ -73 +73 @@ void dl_ui_item_label(const DlStatus *st, bool can_download,
+-    default: snprintf(out, (size_t)cap, TR("Download")); break;
++    default: snprintf(out, (size_t)cap, "%s", TR("Download")); break;
+@@ -129 +129 @@ void dl_ui_banner(const DlUiContext *cx, const DlSpaceReport *space, bool held,
+-        snprintf(out, (size_t)cap, TR("Can't check free HDD space: downloads paused"));
++        snprintf(out, (size_t)cap, "%s", TR("Can't check free HDD space: downloads paused"));
+@@ -139 +139 @@ void dl_ui_hdd_header(const DlSpaceReport *space, char *out, int cap) {
+-        snprintf(out, (size_t)cap, TR("HDD: free space unknown \xC2\xB7 downloads are paused"));
++        snprintf(out, (size_t)cap, "%s", TR("HDD: free space unknown \xC2\xB7 downloads are paused"));
+@@ -195 +195 @@ void dl_ui_row(const DlStatus *st, const DlUiContext *cx, DlUiRow *o) {
+-        snprintf(o->status, sizeof(o->status), TR("Downloading"));
++        snprintf(o->status, sizeof(o->status), "%s", TR("Downloading"));
+@@ -201 +201 @@ void dl_ui_row(const DlStatus *st, const DlUiContext *cx, DlUiRow *o) {
+-            snprintf(o->status, sizeof(o->status), TR("Waiting for sign-in"));
++            snprintf(o->status, sizeof(o->status), "%s", TR("Waiting for sign-in"));
+@@ -204 +204 @@ void dl_ui_row(const DlStatus *st, const DlUiContext *cx, DlUiRow *o) {
+-            snprintf(o->status, sizeof(o->status), TR("Paused while streaming"));
++            snprintf(o->status, sizeof(o->status), "%s", TR("Paused while streaming"));
+@@ -210 +210 @@ void dl_ui_row(const DlStatus *st, const DlUiContext *cx, DlUiRow *o) {
+-            snprintf(o->status, sizeof(o->status), TR("Waiting..."));
++            snprintf(o->status, sizeof(o->status), "%s", TR("Waiting..."));
+@@ -220 +220 @@ void dl_ui_row(const DlStatus *st, const DlUiContext *cx, DlUiRow *o) {
+-            snprintf(o->status, sizeof(o->status), TR("Paused"));
++            snprintf(o->status, sizeof(o->status), "%s", TR("Paused"));
+@@ -225 +225 @@ void dl_ui_row(const DlStatus *st, const DlUiContext *cx, DlUiRow *o) {
+-        snprintf(o->status, sizeof(o->status), TR("Downloaded"));
++        snprintf(o->status, sizeof(o->status), "%s", TR("Downloaded"));
+@@ -232 +232 @@ void dl_ui_row(const DlStatus *st, const DlUiContext *cx, DlUiRow *o) {
+-        snprintf(o->status, sizeof(o->status), TR("Cancelled"));
++        snprintf(o->status, sizeof(o->status), "%s", TR("Cancelled"));

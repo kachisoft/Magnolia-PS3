@@ -1,0 +1,3 @@
+The Mozilla-derived CA bundle `cacert.pem` is the 2026-11-05 release from https://curl.se/docs/caextract.html; SHA-256 `427c064216761a1e72a8b30f0d954d08cb6e4435a82091fb865afd20c8497285`. Its original Mozilla `certdata.txt` is included, SHA-256 `3ec2b4d240dc12c747eaf450061db84af757c483bbda302f9e29ceb5d70be510`, matching the hash recorded in the bundle. Both are MPL-2.0; see `licenses/third-party/MPL-2.0.txt`.
+
+PEM conversion omits Mozilla's per-root name constraints; see curl's CA extract page. Review updates and applicable constraints before release. A stale bundle can fail closed when the server's trust chain changes.

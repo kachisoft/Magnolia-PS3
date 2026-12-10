@@ -1,0 +1,48 @@
+#pragma once
+#include <ppu-types.h>
+#include "jellyfin_api.h"
+
+// Show the "now playing" screen for the given item.
+// resume_secs > 0 starts playback at that position (Continue Watching).
+// Blocks until the user presses START to go back.
+// media_source_id selects a version before the stream opens; NULL/empty uses
+// Jellyfin's default.  Sources are intentionally not switchable mid-playback.
+void show_player(const JFItem *item, u32 resume_secs = 0,
+                 const char *media_source_id = NULL);
+
+// Where the last playback ended, in whole seconds (0 for none).  The Media browser stores it
+// as the resume point.
+u32 player_last_position_secs(void);
+// The runtime of that playback in seconds (0 = unknown).
+u32 player_last_total_secs(void);
+
+// End-of-item auto-advance.  Arm before show_player() when the item has a
+// follower: during the last 90 s of playback the player shows a popup badge
+// reading `label` (with the instruction line `hint` drawn separately below
+// it), and SELECT ends playback with the next-request flag set.  Episodes
+// additionally auto-advance — the last 30 s show a countdown that sets the
+// flag when it reaches zero (or when the stream EOFs inside that window).
+// The armed state is consumed by the next show_player() call;
+// player_take_next_request() returns and clears the flag.
+void player_arm_next(const char *label, const char *hint);
+// The item has one before it: L1 ends playback with the next-request flag set
+// and player_took_prev() true.  Consumed by the next show_player() call too.
+void player_arm_prev(void);
+// After player_take_next_request() returned true: the viewer went back, not on.
+bool player_took_prev(void);
+// The names of what player_arm_next / player_arm_prev lead to, for Options'
+// Next / Previous Episode (NULL or "" for none).  Consumed with the arming.
+void player_set_nav_names(const char *next_name, const char *prev_name);
+
+// Episode chains (2026-09-26): what the last playback used, so the next
+// episode keeps the same audio LANGUAGE and a matching version.
+// player_chain_begin() clears it; each show_player() records into it and, if
+// a chain is running, prefers the recorded language over the server default.
+void        player_chain_begin(void);
+void        player_chain_end(void);
+const char *player_chain_source_label(void);   // "" when none
+bool player_take_next_request(void);
+
+// Live TV: the channel playing when the last live playback ended (channel up
+// and down move it), "" before the first.  The Live TV list selects it on return.
+const char *player_live_last_channel(void);

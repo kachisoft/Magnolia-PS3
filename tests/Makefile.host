@@ -1,0 +1,47 @@
+# Host regression tests shipped with Magnolia.
+CC       ?= cc
+CXX      ?= c++
+CFLAGS   ?= -O2 -Wall
+CXXFLAGS ?= -O2 -Wall
+CFLAGS   += -I../source/audio -I../source/audio/a52 -I../source/util -I../source/i18n
+CXXFLAGS += -I../source/api -I../source/net -I../source/i18n
+
+PGS_SRC := ../source/player/subtitles_pgs.c
+
+TESTS := test_jbuf_order test_plex_library test_plex_play_plan test_plex_playback \
+         test_plex_playback_worker test_plex_stability test_subtitles test_video_geometry
+SYNTHETIC_MEDIA_TESTS := test_plex_playback test_plex_playback_worker
+
+.PHONY: all check clean
+all: $(TESTS)
+
+check: all
+	@set -e; for test in $(filter-out $(SYNTHETIC_MEDIA_TESTS),$(TESTS)); do ./$$test; done
+	bash run_plex_playback_test.sh
+
+clean:
+	rm -f $(TESTS)
+
+test_jbuf_order: test_jbuf_order.cpp ../source/video/jbuf.cpp
+	$(CXX) $(CXXFLAGS) -Ihoststub -I../source/video -I../source/util -I../source -o $@ test_jbuf_order.cpp
+
+test_plex_library: test_plex_library.cpp ../source/api/plex_library.c ../source/api/plex_play_plan.c ../source/video/mkv_demux.cpp ../source/ui/plex_detail_layout.h
+	$(CXX) $(CXXFLAGS) -std=c++11 -Wextra -Werror -o $@ $(filter %.cpp %.c,$^)
+
+test_plex_play_plan: test_plex_play_plan.c ../source/api/plex_play_plan.c ../source/api/plex_library.c
+	$(CC) $(CFLAGS) -Wextra -Werror -I../source/api -o $@ $^
+
+test_plex_playback: test_plex_playback.c ../source/api/plex_playback.c ../source/video/h264_sps.c ../source/api/plex_play_plan.c
+	$(CC) $(CFLAGS) -Wextra -Werror -I../source/api -o $@ $^
+
+test_plex_playback_worker: test_plex_playback_worker.cpp ../source/net/plex_playback_worker.cpp ../source/api/plex_playback.c ../source/video/h264_sps.c ../source/api/plex_play_plan.c
+	$(CXX) $(CXXFLAGS) -std=c++11 -Wextra -Werror -pthread -Iplex_stubs -I../source/util -I../third_party/monocypher -o $@ $^
+
+test_plex_stability: test_plex_stability.cpp ../source/util/magnolia_storage.cpp ../source/util/plex_settings.cpp ../source/util/vquality.cpp ../source/player/core/plex_rebuffer.h
+	$(CXX) $(CXXFLAGS) -std=c++11 -Wextra -Werror -Ihoststub -I../source/util -I../source/player/core -I../source/audio -o $@ $(filter %.cpp,$^)
+
+test_subtitles: test_subtitles.cpp ../source/player/subtitles.cpp ../source/player/subtitles.h ../source/player/core/subtitle_timing.h $(PGS_SRC)
+	$(CXX) $(CXXFLAGS) -o $@ test_subtitles.cpp $(PGS_SRC)
+
+test_video_geometry: test_video_geometry.cpp ../source/video/video_geometry.h ../source/video/h264_sps.c ../source/video/h264_sps.h
+	$(CXX) $(CXXFLAGS) -Wextra -Werror -I../source/video -o $@ test_video_geometry.cpp ../source/video/h264_sps.c

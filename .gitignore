@@ -1,0 +1,44 @@
+# Local investigation checkouts and temporary artifacts
+/work/
+/outputs/
+/local/
+/MAGNOLIA/
+/MGNL00001_auth/
+/PXHC00001_auth/
+
+# Runtime dumps, local credentials and fixture signing keys
+*.log
+*.log.*
+*.key
+*.p12
+*.pfx
+*.pem
+!/assets/certs/cacert.pem
+.env
+.env.*
+!.env.example
+token.dat
+server.dat
+LOGIN.TXT
+PS3UPDAT.PUP
+
+# SDK archives and generated executables outside the primary build directory
+ps3dev-linux-*.tar.gz
+*.pkg
+*.elf
+*.self
+
+# PS3 build outputs and regenerated font headers
+/obj/
+/data/
+**/USRDIR/data/
+/*.map
+/source/spu/kernel/build/
+/source/gfx/opensans_ofl_regular.h
+/source/gfx/opensans_ofl_bold.h
+
+# Upstream host test executables and intermediate objects
+/tests/test_*
+!/tests/test_*.*
+/tests/*.o
+__pycache__/

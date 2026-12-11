@@ -1,6 +1,9 @@
 #include "plex_range_play.h"
 #include "plex_playback.h"
 #include "magnolia_log.h"
+#ifdef __PPU__
+#include "meminfo.h"
+#endif
 #include "mkv_ts.h"
 #include "mp4_demux.h"
 #include "local_subs.h"
@@ -172,17 +175,32 @@ PlexDiscoveryIO plex_range_play(const PlexLibraryServer *server,const char *ca,
     }
     if(checked!=1) return report(PLEX_RANGE_PREFIX,PLEX_DISC_IO_UNSUPPORTED);
     report(PLEX_RANGE_PREFIX);
-    plex_part_started(part);
+    const auto next_offset=[&] {
+        return container.mkv?mkv_ts_next_offset(container.ts):mp4_reader_next_offset(container.mp4_reader,length);
+    };
+    if(stats) __atomic_store_n(&stats->startup_stage,PLEX_STAGE_FORMAT,__ATOMIC_RELAXED);
+    const auto prefill=plex_part_started(part,next_offset());
+    report(PLEX_RANGE_PREFILL,prefill);
+    if(stats) {
+        const auto coverage=__atomic_load_n(&stats->range_coverage,__ATOMIC_ACQUIRE);
+        magnolia_event(MAG_RANGE_CACHE,(int)((uint32_t)coverage/1024),(int)((coverage>>32)/1024),0);
+    }
+#ifdef __PPU__
+    magnolia_event(MAG_RANGE_MEMORY,(int)meminfo_avail_kb(),prefill,0);
+#endif
+    if(prefill!=PLEX_DISC_IO_OK) return prefill;
     *plan=accepted;
     uint64_t remux_us=0;
     do {
         if(cancelled && __atomic_load_n(cancelled,__ATOMIC_ACQUIRE)) return PLEX_DISC_IO_CANCELLED;
-        if(sink(context,bytes.get(),(size_t)used)!=(size_t)used)
-            return cancelled && __atomic_load_n(cancelled,__ATOMIC_ACQUIRE)?
-                PLEX_DISC_IO_CANCELLED:PLEX_DISC_IO_FAILED;
+        if(sink(context,bytes.get(),(size_t)used)!=(size_t)used) {
+            const auto error=plex_part_error(part);
+            return error==PLEX_DISC_IO_OK?PLEX_DISC_IO_FAILED:error;
+        }
         const uint64_t began=plex_media_micros();
         const uint64_t wait=plex_part_wait_us(part);
         used=mkv_ts_read(container.ts,bytes.get(),188*128);
+        plex_part_position(part,next_offset());
         if(stats) {
             const uint64_t elapsed=plex_media_micros()-began;
             const uint64_t stalled=plex_part_wait_us(part)-wait;

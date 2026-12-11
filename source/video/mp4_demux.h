@@ -59,6 +59,8 @@ void       mp4_reader_close(Mp4Reader *r);
 // at their sample at or before that sample's time.  `video_track` 0 = no video (the others go to the
 // target itself).  True on success.
 bool       mp4_reader_seek(Mp4Reader *r, int video_track, uint64_t target_ns);
+// File position of the next selected sample in decode order, or eof.
+uint64_t   mp4_reader_next_offset(const Mp4Reader *r, uint64_t eof);
 // Next frame: 1 with *out filled (data valid until the next call), 0 at the end, -1 on a read error.
 int        mp4_reader_next(Mp4Reader *r, MkvFrame *out);
 // Samples skipped because they did not fit the buffer.

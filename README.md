@@ -20,7 +20,7 @@ Magnolia aims to preserve original media quality, prioritize audio quality, avoi
 - HDMI Dolby Digital, Dolby Digital Plus and DTS bitstream output
 - TrueHD and DTS-HD Master Audio decoding to multichannel LPCM
 - Embedded and external subtitle support, subtitle search and synchronization
-- Per-server Low Bitrate Mode
+- Per-server Bitrate Mode
 - Magnolia Velvet interface with HD, standard-definition and 4:3 CRT layouts
 
 ## Screenshots
@@ -41,12 +41,11 @@ Captured on a physical PlayStation 3.
 
 Magnolia uses original-container Ranges for compatible media and requests Plex HLS when media needs conversion or the original route cannot be used. Playback decisions preserve original video and audio when the console, server and selected route support them.
 
-| Playback mode | Planning limit |
-|---|---|
-| HTTP Ranges | 16 Mbps total container bitrate |
-| HTTP HLS | 10 Mbps video target |
-| HTTP Low Bitrate Mode | 4 Mbps video target |
-| HTTPS media | 5 Mbps combined budget |
+| Playback mode | Low | Standard (default) | Unlimited |
+|---|---|---|---|
+| HTTP Ranges | 16 Mbps container, 4 Mbps video | 16 Mbps container | No client bitrate limit |
+| HTTP HLS | 4 Mbps video target | 10 Mbps video target | No client bitrate target |
+| HTTPS media | 5 Mbps combined budget | 5 Mbps combined budget | 5 Mbps combined budget |
 
 These are software planning limits intended to support stable playback.
 

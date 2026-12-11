@@ -13,6 +13,7 @@
 #include <time.h>
 #ifdef __PPU__
 #include <lv2/systime.h>
+#include "meminfo.h"
 #endif
 #include <net/net.h>
 #include <sysmodule/sysmodule.h>
@@ -23,9 +24,12 @@
 
 static PlexStreamRing ring;
 static bool format_verified;
+static unsigned char hls_tail[PLEX_TS_PACKET];
+static size_t hls_tail_size;
 static PlexTsAudio delivered_audio;
 static int ready, finished, started, codec_error;
 static volatile int cancelled;
+static unsigned cancelled_at;
 static PlexDiscoveryIO result;
 static PlexLibraryServer server;
 static int rating_key;
@@ -36,6 +40,7 @@ static sys_ppu_thread_t thread;
 static PlexTransportStats transport_stats;
 static unsigned startup_segments, startup_media_ms;
 static unsigned blocked_ms, read_bytes, underruns;
+static unsigned presenting, session_underruns;
 static unsigned consumed_bytes, published_bytes;
 static volatile unsigned starved, producer_wait_since_ms;
 static unsigned fallback_stage, fallback_result;
@@ -52,6 +57,7 @@ static bool fallback_allowed(PlexDiscoveryIO code) {
 static bool trial_startup_failed(PlexDiscoveryIO code,int probe_error,bool format_ok,
                                  const PlexPlayDiagnostic &diag) {
     if(!fallback_allowed(code) || diag.reason==PLEX_REASON_HLS_BUDGET ||
+       diag.reason==PLEX_REASON_HLS_BUFFER ||
        diag.reason==PLEX_REASON_PERMISSION || diag.reason==PLEX_REASON_SUBTITLE ||
        diag.reason==PLEX_REASON_STALE_VERSION || diag.stage==PLEX_STAGE_IDENTITY)
         return false;
@@ -60,7 +66,9 @@ static bool trial_startup_failed(PlexDiscoveryIO code,int probe_error,bool forma
         code==PLEX_DISC_IO_RESPONSE || code==PLEX_DISC_IO_UNSUPPORTED;
 }
 static void discard_unpublished_input() {
-    ring.read_pos=ring.write_pos=0;
+    plex_ring_reset(&ring);
+    hls_tail_size=0;
+    transport_stats.hls_fill_deadline=0;
     codec_error=0;
     format_verified=false;
     transport_stats.gate_ready=0;
@@ -70,7 +78,7 @@ static void discard_unpublished_input() {
     __atomic_store_n(&transport_stats.input_done,0,__ATOMIC_RELEASE);
     __atomic_store_n(&transport_stats.input_complete,0,__ATOMIC_RELEASE);
 }
-static void publish_ready(unsigned threshold=PLEX_STREAM_CAP/2) {
+static void publish_ready(unsigned threshold) {
     transport_stats.gate_ready=1;
     magnolia_event(MAG_PLAY_GATE,1,(int)plex_ring_size(&ring),threshold);
     __atomic_store_n(&ready,1,__ATOMIC_RELEASE);
@@ -172,23 +180,35 @@ bool plex_play_terminated() {
 const char *plex_play_termination_text() {
     return plex_play_terminated()?timeline_termination.text:"";
 }
+static unsigned startup_target() {
+    return plan.range_transport?PLEX_STREAM_CAP/2:PLEX_HLS_TARGET;
+}
+
+static void publish_if_full() {
+    const unsigned target=startup_target();
+    if(format_verified && !plex_play_ready() && plex_ring_size(&ring)>=target)
+        publish_ready(target);
+}
+
+static bool range_failed() {
+    return plan.range_transport && __atomic_load_n(&transport_stats.range_failed,__ATOMIC_ACQUIRE);
+}
 static bool enqueue(const void *bytes,size_t size) {
     const auto *p=(const unsigned char *)bytes;
     unsigned waited=0;
     unsigned blocked_since=0;
-    while(size && !stopping()) {
+    while(size && !stopping() && !range_failed()) {
         size_t n=plex_ring_put(&ring,p,size);
         size-=n;
         p+=n;
-        if(format_verified && !__atomic_load_n(&ready,__ATOMIC_RELAXED) && plex_ring_size(&ring)>=PLEX_STREAM_CAP/2)
-            publish_ready();
+        publish_if_full();
         if(!n) {
             if(!blocked_since) {
                 blocked_since=(unsigned)timeline_millis();
                 if(!blocked_since) blocked_since=1;
                 __atomic_store_n(&producer_wait_since_ms,blocked_since,__ATOMIC_RELEASE);
             }
-            usleep(1000);
+            usleep(plan.range_transport?1000:5000);
         } else if(blocked_since) {
             waited+=(unsigned)timeline_millis()-blocked_since;
             blocked_since=0;
@@ -200,13 +220,15 @@ static bool enqueue(const void *bytes,size_t size) {
         __atomic_store_n(&producer_wait_since_ms,0,__ATOMIC_RELEASE);
     }
     if(waited) __atomic_add_fetch(&blocked_ms,waited,__ATOMIC_RELAXED);
-    return !stopping();
+    return !stopping() && !range_failed();
 }
 static void accept_format() {
     __atomic_store_n(&transport_stats.startup_stage,PLEX_STAGE_FORMAT,__ATOMIC_RELAXED);
     magnolia_event(MAG_AUDIO_STARTUP,plan.audio,delivered_audio.codec,delivered_audio.channels);
-    if(plex_plan_uses_hls(&plan))
+    if(plex_plan_uses_hls(&plan)) {
+        transport_stats.hls_fill_deadline=timeline_millis()+PLEX_HLS_REFILL_MS;
         magnolia_event(MAG_HLS_PAYLOAD,plan.audio,delivered_audio.codec,delivered_audio.probe_flags);
+    }
     format_verified=true;
 }
 static bool accept_dts_core() {
@@ -219,27 +241,50 @@ static bool accept_dts_core() {
     return true;
 }
 
-static size_t receive(void *,const void *bytes,size_t size) {
-    if(stopping()) return 0;
+static bool receive_packets(const unsigned char *bytes,size_t size) {
+    if(stopping()) return false;
     size_t consumed=0;
     if(!format_verified) {
-        // The consumer has not been released. Use the still-contiguous ring
-        // as the bounded startup probe and keep every byte for playback.
-        consumed=plex_ring_put(&ring,bytes,size);
+        // Bound codec inspection independently of the transport ring size.
+        constexpr size_t probe_limit=PLEX_TS_PREFIX/PLEX_TS_PACKET*PLEX_TS_PACKET;
+        const size_t remaining=probe_limit-plex_ring_size(&ring);
+        consumed=plex_ring_put(&ring,bytes,size<remaining?size:remaining);
         const size_t prefix=plex_ring_size(&ring);
         const int match=plex_ts_inspect(ring.bytes,prefix,&plan,&delivered_audio);
-        if(match<0 || (!match && prefix>=PLEX_TS_PREFIX && !accept_dts_core())) {
+        if(match<0 || (!match && prefix>=probe_limit && !accept_dts_core())) {
             magnolia_event(MAG_AUDIO_STARTUP,plan.audio,delivered_audio.codec,match<0?-1:0);
             magnolia_event(MAG_PLAY_GATE,-1,(int)prefix,PLEX_TS_PREFIX);
             codec_error=1;
-            return 0;
+            return false;
         }
         if(match>0) accept_format();
-        if(!format_verified) return size;
-        if(prefix>=PLEX_STREAM_CAP/2) publish_ready();
+        if(!format_verified) return true;
+        publish_if_full();
     }
-    if(!enqueue((const unsigned char *)bytes+consumed,size-consumed)) return 0;
-    return size;
+    return enqueue(bytes+consumed,size-consumed);
+}
+
+static size_t receive(void *,const void *data,size_t size) {
+    const auto *bytes=static_cast<const unsigned char *>(data);
+    if(plan.range_transport) return receive_packets(bytes,size)?size:0;
+
+    // Curl callbacks can split a TS packet. Keep its tail outside the ring
+    // until the transport's sync checks and the remaining packet bytes arrive.
+    size_t used=0;
+    if(hls_tail_size) {
+        const size_t need=PLEX_TS_PACKET-hls_tail_size;
+        used=size<need?size:need;
+        memcpy(hls_tail+hls_tail_size,bytes,used);
+        hls_tail_size+=used;
+        if(hls_tail_size<PLEX_TS_PACKET) return stopping()?0:size;
+        if(!receive_packets(hls_tail,PLEX_TS_PACKET)) return 0;
+        hls_tail_size=0;
+    }
+    const size_t whole=(size-used)/PLEX_TS_PACKET*PLEX_TS_PACKET;
+    if(whole && !receive_packets(bytes+used,whole)) return 0;
+    hls_tail_size=size-used-whole;
+    if(hls_tail_size) memcpy(hls_tail,bytes+used+whole,hls_tail_size);
+    return stopping()?0:size;
 }
 
 static int startup_segment(int sequence,unsigned media_ms,unsigned body_bytes) {
@@ -250,17 +295,40 @@ static int startup_segment(int sequence,unsigned media_ms,unsigned body_bytes) {
     if(startup_segments<=3)
         magnolia_event(MAG_HLS_PROBE,sequence,body_bytes,delivered_audio.probe_flags);
     if(!format_verified && startup_segments>=3 && startup_media_ms>=6000) accept_dts_core();
-    if(format_verified && startup_media_ms>=1000) {
-        // A second of complete validated HLS media can be smaller than the
-        // byte prefill target (e.g. low-motion video during a resume).
-        publish_ready(0);
-    } else if(!format_verified && startup_segments>=3 && startup_media_ms>=6000) {
+    if(!format_verified && startup_segments>=3 && startup_media_ms>=6000) {
         magnolia_event(MAG_HLS_PROBE,sequence,body_bytes,delivered_audio.probe_flags);
         magnolia_event(MAG_PLAY_GATE,-1,(int)plex_ring_size(&ring),PLEX_TS_PREFIX);
         codec_error=1;
         return 0;
     }
     return 1;
+}
+
+static bool prepare_ring(bool hls) {
+    const unsigned allocation=hls?PLEX_HLS_ALLOC:PLEX_STREAM_CAP;
+    if(plex_play_capacity()==(hls?PLEX_HLS_TARGET:PLEX_STREAM_CAP)) return true;
+    if(plex_ring_allocate(&ring,allocation,hls?PLEX_HLS_TARGET:PLEX_STREAM_CAP)) {
+#ifdef __PPU__
+        playback_memory_sample(hls?PLAY_MEMORY_HLS:PLAY_MEMORY_ADAPTER);
+        u32 memory,low;
+        const bool valid=playback_memory_read(&memory,&low);
+        magnolia_event(MAG_PLAY_BUFFER,(int)(allocation/1024),valid?(int)memory:-1,hls);
+#endif
+        return true;
+    }
+    magnolia_event(MAG_PLAY_BUFFER,-1,(int)(allocation/1024),hls);
+    return false;
+}
+
+static PlexDiscoveryIO fetch_hls(const char *ca,const char *session) {
+    __atomic_store_n(&transport_stats.range_coverage,0,__ATOMIC_RELEASE);
+    if(!prepare_ring(true)) {
+        diagnostic.stage=PLEX_STAGE_FORMAT;
+        diagnostic.reason=PLEX_REASON_BUFFER_MEMORY;
+        return PLEX_DISC_IO_SETUP;
+    }
+    return plex_media_fetch(&server,ca,&cancelled,rating_key,session,&plan,
+        receive,nullptr,&diagnostic,&transport_stats);
 }
 
 static void work(void *) {
@@ -297,6 +365,11 @@ static void work(void *) {
                     if(tried_range) {
                         __atomic_store_n(&transport_stats.startup_stage,PLEX_STAGE_ORIGINAL,__ATOMIC_RELAXED);
                         diagnostic.stage=PLEX_STAGE_ORIGINAL;
+                        if(!prepare_ring(false)) {
+                            diagnostic.reason=PLEX_REASON_BUFFER_MEMORY;
+                            result=PLEX_DISC_IO_SETUP;
+                            break;
+                        }
                         result=plex_range_play(&server,ca,&cancelled,route_session,&plan,receive,nullptr,&subtitle_missing,&transport_stats);
                         if(!plex_play_ready() && !stopping() && result!=PLEX_DISC_IO_OK)
                             magnolia_event(MAG_PLAY_FALLBACK,PLEX_STAGE_ORIGINAL,result,requested.media_scheme);
@@ -321,7 +394,7 @@ static void work(void *) {
                             diagnostic.reason=PLEX_REASON_LOCAL_SUBTITLE;
                             if(result==PLEX_DISC_IO_OK) result=PLEX_DISC_IO_UNSUPPORTED;
                         } else {
-                            result=plex_media_fetch(&server,ca,&cancelled,rating_key,route_session,&plan,receive,nullptr,&diagnostic,&transport_stats);
+                            result=fetch_hls(ca,route_session);
                         }
                     }
                 }
@@ -357,8 +430,7 @@ static void work(void *) {
                         plan.channels=2;
                         __atomic_store_n(&timeline.session,(const char *)audio_session,__ATOMIC_RELEASE);
                         diagnostic={};
-                        result=plex_media_fetch(&server,ca,&cancelled,rating_key,audio_session,&plan,
-                            receive,nullptr,&diagnostic,&transport_stats);
+                        result=fetch_hls(ca,audio_session);
                         if(plex_play_ready() || plan.audio!=PLEX_CODEC_EAC3 ||
                            !trial_startup_failed(result,codec_error,format_verified,diagnostic)) break;
                     }
@@ -380,6 +452,7 @@ static void work(void *) {
                 }
                 if(requested.media_scheme!=PLEX_MEDIA_HTTP || plex_play_ready() || stopping() ||
                    diagnostic.reason==PLEX_REASON_HLS_BUDGET ||
+                   diagnostic.reason==PLEX_REASON_HLS_BUFFER || diagnostic.reason==PLEX_REASON_BUFFER_MEMORY ||
                    (!plex_media_can_retry_https(result) &&
                     !(result==PLEX_DISC_IO_OK && !format_verified))) break;
                 if(!https_fallback_plan.mode) {
@@ -405,7 +478,7 @@ static void work(void *) {
                 magnolia_event(MAG_PLAY_FALLBACK,fallback_stage,fallback_result);
             }
             if(result==PLEX_DISC_IO_OK && format_verified && !stopping() && !plex_play_ready())
-                publish_ready();
+                publish_ready(0); // Clean EOF is the only short-fill exception.
             if(codec_error || (result==PLEX_DISC_IO_OK && !format_verified)) {
                 diagnostic.stage=PLEX_STAGE_FORMAT;
                 if(plex_plan_uses_hls(&plan))
@@ -414,7 +487,8 @@ static void work(void *) {
             }
             if(plex_play_ready() && plan.mode==PLEX_PLAN_DIRECT) diagnostic.confirmed=1;
             if(!subtitle_missing && plan.media_scheme==PLEX_MEDIA_HTTP && plex_media_can_retry_https(result) &&
-               diagnostic.reason!=PLEX_REASON_HLS_BUDGET)
+               diagnostic.reason!=PLEX_REASON_HLS_BUDGET && diagnostic.reason!=PLEX_REASON_HLS_BUFFER &&
+               diagnostic.reason!=PLEX_REASON_BUFFER_MEMORY)
                 __atomic_store_n(&transport_stats.http_input_failed,1,__ATOMIC_RELEASE);
             __atomic_store_n(&transport_stats.input_complete,result==PLEX_DISC_IO_OK && format_verified && !stopping(),
                 __ATOMIC_RELEASE);
@@ -450,13 +524,16 @@ bool plex_play_start(const PlexLibraryServer &selected,int id,const PlexPlayPlan
                      unsigned duration_ms,const PlexPlayPlan *https_fallback,uint64_t resumed_hls_budget) {
     if(started || id<=0 || !chosen.mode || chosen.mode==PLEX_PLAN_DIRECT ||
        (https_fallback && https_fallback->mode==PLEX_PLAN_DIRECT)) return false;
-    ring.read_pos=ring.write_pos=0;
+    plex_ring_reset(&ring);
+    hls_tail_size=0;
+    transport_stats.hls_fill_deadline=0;
     format_verified=false;
     delivered_audio={};
     codec_error=0;
     ready=finished=0;
     result=PLEX_DISC_IO_SETUP;
     __atomic_store_n(&cancelled,0,__ATOMIC_RELAXED);
+    cancelled_at=0;
     rating_key=id;
     plan=chosen;
     https_fallback_plan=https_fallback?*https_fallback:PlexPlayPlan{};
@@ -467,6 +544,7 @@ bool plex_play_start(const PlexLibraryServer &selected,int id,const PlexPlayPlan
     transport_stats.startup_segment=startup_segment;
     transport_stats.hls_began_ms=resumed_hls_budget;
     blocked_ms=read_bytes=underruns=consumed_bytes=published_bytes=0;
+    __atomic_store_n(&presenting,0,__ATOMIC_RELAXED);
     __atomic_store_n(&starved,0,__ATOMIC_RELAXED);
     __atomic_store_n(&producer_wait_since_ms,0,__ATOMIC_RELAXED);
     __atomic_store_n(&fallback_stage,0,__ATOMIC_RELAXED);
@@ -487,6 +565,9 @@ bool plex_play_start(const PlexLibraryServer &selected,int id,const PlexPlayPlan
 }
 bool plex_play_active() { return started!=0; }
 uint64_t plex_play_hls_budget_after_reap() { return started?0:transport_stats.hls_began_ms; }
+uint64_t plex_play_range_coverage() {
+    return __atomic_load_n(&transport_stats.range_coverage,__ATOMIC_ACQUIRE);
+}
 bool plex_play_ready() { return __atomic_load_n(&ready,__ATOMIC_ACQUIRE)!=0; }
 int plex_play_startup_stage() { return __atomic_load_n(&transport_stats.startup_stage,__ATOMIC_RELAXED); }
 PlexPlayPlan plex_play_accepted_plan() { return plan; }
@@ -503,18 +584,27 @@ bool plex_play_http_failed() {
     return __atomic_load_n(&transport_stats.http_input_failed,__ATOMIC_ACQUIRE)!=0;
 }
 bool plex_play_starved() { return __atomic_load_n(&starved,__ATOMIC_ACQUIRE)!=0; }
+unsigned plex_play_capacity() { return (unsigned)plex_ring_capacity(&ring); }
 unsigned plex_play_buffered() {
     const size_t bytes=plex_ring_size(&ring);
     // An observer can straddle a consumer advance and a producer refill.
-    return bytes>PLEX_STREAM_CAP?PLEX_STREAM_CAP:(unsigned)bytes;
+    return (unsigned)bytes;
 }
-void plex_play_cancel() { if(started) plex_https_cancel(&cancelled); }
+void plex_play_cancel() {
+    if(started && !stopping()) {
+        cancelled_at=(unsigned)timeline_millis();
+        plex_https_cancel(&cancelled);
+    }
+}
 bool plex_play_reap() {
     if(!started || !__atomic_load_n(&finished,__ATOMIC_ACQUIRE)) return false;
     u64 status;
     if(sysThreadJoin(thread,&status)!=0) return false;
     __atomic_store_n(&ready,0,__ATOMIC_RELEASE);
     started=0;
+    if(cancelled_at)
+        magnolia_event(MAG_PLAY_CANCEL,(int)((unsigned)timeline_millis()-cancelled_at),result,plan.range_transport);
+    plex_ring_release(&ring);
     return true;
 }
 PlexDiscoveryIO plex_play_result() {
@@ -528,10 +618,16 @@ static void publish_consumed() {
     published_bytes=consumed_bytes;
     __atomic_store_n(&read_bytes,published_bytes,__ATOMIC_RELAXED);
 }
+void plex_play_stats_begin() { __atomic_store_n(&session_underruns,0,__ATOMIC_RELAXED); }
+void plex_play_mark_presenting() { __atomic_store_n(&presenting,1,__ATOMIC_RELEASE); }
+unsigned plex_play_session_underruns() { return __atomic_load_n(&session_underruns,__ATOMIC_RELAXED); }
+
 static void note_starved() {
     publish_consumed();
     if(!__atomic_load_n(&starved,__ATOMIC_RELAXED)) {
         __atomic_add_fetch(&underruns,1,__ATOMIC_RELAXED);
+        if(__atomic_load_n(&presenting,__ATOMIC_ACQUIRE))
+            __atomic_add_fetch(&session_underruns,1,__ATOMIC_RELAXED);
         __atomic_store_n(&starved,1,__ATOMIC_RELEASE);
     }
 }
@@ -621,7 +717,14 @@ PlexPlaybackStats plex_play_stats() {
              body_callback_active,
              __atomic_load_n(&transport_stats.http_input_failed,__ATOMIC_ACQUIRE),
              __atomic_load_n(&transport_stats.input_complete,__ATOMIC_ACQUIRE),
-             (unsigned)plex_play_startup_stage(),0,0,nullptr,0,PLEX_HLS_AUDIO_INITIAL},
+             (unsigned)plex_play_startup_stage(),0,0,nullptr,0,PLEX_HLS_AUDIO_INITIAL,
+             __atomic_load_n(&transport_stats.range_coverage,__ATOMIC_ACQUIRE),
+             __atomic_load_n(&transport_stats.range_failed,__ATOMIC_ACQUIRE),0,
+             __atomic_load_n(&transport_stats.range_capacity,__ATOMIC_ACQUIRE),
+             __atomic_load_n(&transport_stats.range_target,__ATOMIC_RELAXED),
+             __atomic_load_n(&transport_stats.range_sparse_requests,__ATOMIC_RELAXED),
+             __atomic_load_n(&transport_stats.range_busy_since_ms,__ATOMIC_ACQUIRE),
+             __atomic_load_n(&transport_stats.range_position,__ATOMIC_RELAXED)},
             plex_play_buffered(),total_blocked,
             __atomic_load_n(&read_bytes,__ATOMIC_RELAXED),__atomic_load_n(&underruns,__ATOMIC_RELAXED),
             plan.range_transport?PLEX_ROUTE_RANGE:PLEX_ROUTE_HLS,
@@ -633,6 +736,6 @@ PlexPlaybackStats plex_play_stats() {
             plan.source_channels,plan.channels,plan.copy_audio!=0,plan.mode,
             plan.range_transport!=0,
             plan.media_scheme,
-            plan.range_transport && plan.media_scheme==PLEX_MEDIA_HTTP?PLEX_HTTP_RANGE_KBPS:plan.media_ceiling_kbps,
+            plex_plan_media_ceiling(&plan),
             plex_plan_video_target(&plan)};
 }

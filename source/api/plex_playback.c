@@ -1,43 +1,86 @@
 #include "plex_playback.h"
 #include "../video/h264_sps.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+void plex_ring_reset(PlexStreamRing *r) {
+    __atomic_store_n(&r->read_pos,0,__ATOMIC_RELAXED);
+    __atomic_store_n(&r->write_pos,0,__ATOMIC_RELEASE);
+}
+
+size_t plex_ring_capacity(const PlexStreamRing *r) {
+    return __atomic_load_n(&r->capacity,__ATOMIC_ACQUIRE);
+}
+
+void plex_ring_release(PlexStreamRing *r) {
+    __atomic_store_n(&r->capacity,0,__ATOMIC_RELEASE);
+    plex_ring_reset(r);
+    free(r->bytes);
+    r->bytes=NULL;
+}
+
+int plex_ring_allocate(PlexStreamRing *r,size_t allocation,size_t capacity) {
+    if(r->bytes && plex_ring_capacity(r)==capacity) return 1;
+    plex_ring_release(r);
+    if(!capacity || capacity>allocation || capacity>UINT32_MAX/2) return 0;
+    r->bytes=(unsigned char *)malloc(allocation);
+    if(!r->bytes) return 0;
+    __atomic_store_n(&r->capacity,capacity,__ATOMIC_RELEASE);
+    return 1;
+}
+
+// Positions wrap at twice the capacity, so physical wrap is correct even
+// for a capacity that doesn't divide 2^32, and full is distinct from empty.
+static size_t distance(unsigned from,unsigned to,unsigned capacity) {
+    return to>=from?to-from:2*capacity-from+to;
+}
+static unsigned advance(unsigned pos,size_t n,unsigned capacity) {
+    const unsigned period=2u*capacity;
+    return pos>=period-n?pos-(period-n):pos+n;
+}
 size_t plex_ring_size(const PlexStreamRing *r) {
+    size_t capacity=plex_ring_capacity(r);
     unsigned read=__atomic_load_n(&r->read_pos,__ATOMIC_ACQUIRE);
-    return __atomic_load_n(&r->write_pos,__ATOMIC_ACQUIRE)-read;
+    size_t size=distance(read,__atomic_load_n(&r->write_pos,__ATOMIC_ACQUIRE),capacity);
+    // A stats observer can straddle cursor updates. Never over-report storage.
+    return size<=capacity?size:0;
 }
 size_t plex_ring_put(PlexStreamRing *r,const void *data,size_t n) {
+    const unsigned capacity=(unsigned)plex_ring_capacity(r);
     unsigned pos=__atomic_load_n(&r->write_pos,__ATOMIC_RELAXED);
-    size_t available=PLEX_STREAM_CAP-(pos-__atomic_load_n(&r->read_pos,__ATOMIC_ACQUIRE));
+    size_t available=capacity-distance(__atomic_load_n(&r->read_pos,__ATOMIC_ACQUIRE),pos,capacity);
     if(n>available) n=available;
     if(!n) return 0;
-    size_t index=pos%PLEX_STREAM_CAP, first=PLEX_STREAM_CAP-index;
+    size_t index=pos>=capacity?pos-capacity:pos, first=capacity-index;
     if(first>n) first=n;
     memcpy(r->bytes+index,data,first);
     if(first<n) memcpy(r->bytes,(const unsigned char *)data+first,n-first);
-    __atomic_store_n(&r->write_pos,pos+(unsigned)n,__ATOMIC_RELEASE);
+    __atomic_store_n(&r->write_pos,advance(pos,n,capacity),__ATOMIC_RELEASE);
     return n;
 }
-static void ring_copy_out(PlexStreamRing *r,void *out,unsigned pos,size_t n) {
-    size_t index=pos%PLEX_STREAM_CAP, first=PLEX_STREAM_CAP-index;
+static void ring_copy_out(PlexStreamRing *r,void *out,unsigned pos,size_t n,unsigned capacity) {
+    size_t index=pos>=capacity?pos-capacity:pos, first=capacity-index;
     if(first>n) first=n;
     memcpy(out,r->bytes+index,first);
     if(first<n) memcpy((unsigned char *)out+first,r->bytes,n-first);
-    __atomic_store_n(&r->read_pos,pos+(unsigned)n,__ATOMIC_RELEASE);
+    __atomic_store_n(&r->read_pos,advance(pos,n,capacity),__ATOMIC_RELEASE);
 }
 int plex_ring_get(PlexStreamRing *r,void *out,size_t n) {
+    if(!n) return 1;
+    const unsigned capacity=(unsigned)plex_ring_capacity(r);
     unsigned pos=__atomic_load_n(&r->read_pos,__ATOMIC_RELAXED);
-    size_t available=__atomic_load_n(&r->write_pos,__ATOMIC_ACQUIRE)-pos;
+    size_t available=distance(pos,__atomic_load_n(&r->write_pos,__ATOMIC_ACQUIRE),capacity);
     if(n>available) return 0;
-    ring_copy_out(r,out,pos,n);
+    ring_copy_out(r,out,pos,n,capacity);
     return 1;
 }
 size_t plex_ring_get_packets(PlexStreamRing *r,void *out,size_t max_packets) {
+    const unsigned capacity=(unsigned)plex_ring_capacity(r);
     unsigned pos=__atomic_load_n(&r->read_pos,__ATOMIC_RELAXED);
-    size_t packets=(__atomic_load_n(&r->write_pos,__ATOMIC_ACQUIRE)-pos)/PLEX_TS_PACKET;
+    size_t packets=distance(pos,__atomic_load_n(&r->write_pos,__ATOMIC_ACQUIRE),capacity)/PLEX_TS_PACKET;
     if(packets>max_packets) packets=max_packets;
-    if(packets) ring_copy_out(r,out,pos,packets*PLEX_TS_PACKET);
+    if(packets) ring_copy_out(r,out,pos,packets*PLEX_TS_PACKET,capacity);
     return packets;
 }
 static unsigned payload(const unsigned char *ts) {

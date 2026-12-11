@@ -15,7 +15,7 @@
 // previous flip, never for anything else.
 
 // Start a presentation for this item (id selects the artwork and accent).
-void buffering_begin(const char *item_id, const char *title);
+void buffering_begin(const char *item_id, const char *title,bool video_black=false);
 
 // What is happening now.  `label` is the eyebrow ("PREPARING",
 // "CONNECTING", "BUFFERING"); `show_pct` shows the percentage under it;

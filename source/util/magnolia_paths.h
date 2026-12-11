@@ -14,7 +14,7 @@
 #define MAGNOLIA_SUBTITLES MAGNOLIA_CACHE "/subtitles"
 #define MAGNOLIA_LOGS MAGNOLIA_ROOT "/logs"
 #define MAGNOLIA_PLAYER_LOG MAGNOLIA_LOGS "/player_log.txt"
-#define MAGNOLIA_VERSION "1.0.0"
+#define MAGNOLIA_VERSION "1.0.1"
 
 #ifdef __cplusplus
 // The root argument lets host tests use disposable directories. On failure,

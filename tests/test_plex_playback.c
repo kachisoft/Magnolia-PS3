@@ -13,7 +13,7 @@ static void benchmark(unsigned batch) {
     const unsigned turns=16384;
     unsigned reads=0;
     unsigned checksum=0;
-    ring.read_pos=ring.write_pos=0xffffff00u;
+    ring.read_pos=ring.write_pos=2*plex_ring_capacity(&ring)-256;
     const clock_t start=clock();
     for(unsigned i=0;i<turns;++i) {
         assert(plex_ring_put(&ring,bytes,chunk)==chunk);
@@ -30,7 +30,23 @@ static void benchmark(unsigned batch) {
     printf("adapter batch=%u bytes=%zu reads=%u CPU=%.1f ms checksum=%u\n",
         batch,chunk*turns,reads,1000.0*(clock()-start)/CLOCKS_PER_SEC,checksum);
 }
+static void hls_wrap(void) {
+    unsigned char input[3*PLEX_TS_PACKET], output[sizeof input];
+    for(size_t i=0;i<sizeof input;i++) input[i]=(unsigned char)(i*17);
+    assert(!plex_ring_allocate(&ring,0,PLEX_HLS_TARGET));
+    assert(!plex_ring_capacity(&ring) && !ring.bytes);
+    assert(plex_ring_allocate(&ring,PLEX_HLS_ALLOC,PLEX_HLS_TARGET));
+    assert(plex_ring_capacity(&ring)==PLEX_HLS_TARGET);
+    ring.read_pos=ring.write_pos=2*PLEX_HLS_TARGET-PLEX_TS_PACKET;
+    assert(plex_ring_put(&ring,input,sizeof input)==sizeof input);
+    assert(plex_ring_get_packets(&ring,output,3)==3 && !memcmp(input,output,sizeof input));
+    assert(!plex_ring_size(&ring));
+    plex_ring_release(&ring);
+    assert(!plex_ring_capacity(&ring) && !ring.bytes);
+}
 int main(int argc,char **argv) {
+    hls_wrap();
+    assert(plex_ring_allocate(&ring,PLEX_STREAM_CAP,PLEX_STREAM_CAP));
     assert(argc==3 || argc==6 || argc==8 || argc==9);
     PlexPlayPlan plan={.mode=PLEX_PLAN_VIDEO,.audio=PLEX_CODEC_AAC,.width=864,.height=480,.fps=30,.channels=2};
     FILE *f=fopen(argv[1],"rb");
@@ -198,7 +214,7 @@ int main(int argc,char **argv) {
     /* Cross both the uint32 cursor wrap and the ring boundary, including a
        callback ending in a partial packet. */
     unsigned char bulk[3*PLEX_TS_PACKET];
-    ring.read_pos=ring.write_pos=0xffffff80u;
+    ring.read_pos=ring.write_pos=2*plex_ring_capacity(&ring)-128;
     assert(plex_ring_put(&ring,bytes,sizeof bulk-13)==sizeof bulk-13);
     assert(plex_ring_get_packets(&ring,bulk,3)==2 && !memcmp(bytes,bulk,2*PLEX_TS_PACKET));
     assert(!plex_ring_get_packets(&ring,bulk,3));
@@ -211,7 +227,7 @@ int main(int argc,char **argv) {
         benchmark(32);
         benchmark(1);
     }
-    ring.write_pos=ring.read_pos=0xffffff00u;
+    ring.write_pos=ring.read_pos=2*plex_ring_capacity(&ring)-256;
     assert(plex_ring_put(&ring,bytes,sizeof bytes)==sizeof bytes);
     assert(plex_ring_size(&ring)==sizeof bytes && !plex_ring_put(&ring,bytes,1));
     unsigned char packet[188];
@@ -227,4 +243,5 @@ int main(int argc,char **argv) {
     assert(!strstr(path,"Token") && !plex_plan_request(&plan,560,"bad/session",PLEX_STAGE_START,path,sizeof path));
     assert(plex_plan_request(&plan,560,id,PLEX_STAGE_DECISION,path,sizeof path) && strstr(path,"/decision?"));
     puts("Plex playback: H.264/AAC TS startup, unsupported media, packet boundaries and bounded ring passed");
+    plex_ring_release(&ring);
 }

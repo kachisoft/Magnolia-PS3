@@ -56,3 +56,31 @@ static inline int64_t scrub_glide(int64_t shown_ms, int64_t target_ms, uint64_t 
     const int64_t left = target_ms - next;
     return (left > -20 && left < 20) ? target_ms : next;
 }
+
+// Plex: integrate the hold across tier boundaries and retain fractional
+// repeats. A direction edge remains a single 10-second navigation step.
+struct PlexSeekRepeat {
+    int direction=0;
+    uint64_t began=0, repeats=0;
+
+    static uint64_t weighted_time(uint64_t held) {
+        const uint64_t first=held<1000000 ? held : 1000000;
+        const uint64_t second=held<=1000000 ? 0 : held<3000000 ? held-1000000 : 2000000;
+        return 3*first+6*second+(held>3000000 ? 12*(held-3000000) : 0);
+    }
+
+    int tick(int dir,uint64_t now,uint64_t delay,uint64_t interval) {
+        if(!dir || dir!=direction) {
+            direction=dir;
+            began=now;
+            repeats=0;
+            return dir;
+        }
+        const uint64_t held=now-began;
+        if(held<delay) return 0;
+        const uint64_t due=1+(weighted_time(held)-weighted_time(delay))/interval;
+        const uint64_t steps=due-repeats;
+        repeats=due;
+        return dir*(int)(steps>INT32_MAX?INT32_MAX:steps);
+    }
+};

@@ -1,6 +1,7 @@
 #include "plex_pms_probe.h"
 #include "plex_library_transport.h"
 #include "plex_playback_transport.h"
+#include "plex_range_cache.h"
 #include "plex_playback.h"
 #include "plex_play_plan.h"
 #include <unistd.h>
@@ -19,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #ifdef __PPU__
+#include "meminfo.h"
 #include <lv2/systime.h>
 #include <lv2/system.h>
 #include <sys/thread.h>
@@ -161,6 +163,11 @@ typedef struct {
 #define PLEX_HLS_STARTUP_MS 66000
 #endif
 
+static uint64_t startup_end(const MediaConnection *connection) {
+    const PlexTransportStats *gate=connection->startup_gate;
+    return gate && gate->hls_fill_deadline?gate->hls_fill_deadline:connection->startup_deadline;
+}
+
 static int startup_pending(const MediaConnection *connection) {
     return connection->startup_deadline &&
         (!connection->startup_gate || !connection->startup_gate->gate_ready);
@@ -179,6 +186,8 @@ typedef struct {
     const char *range_spec;
     const char *range_etag;
     char *spill;
+    const volatile int *range_closing;
+    uint64_t range_deadline;
     uint64_t streamed;
     uint64_t stats_payload_base;
     const char *path, *session, *client_id;
@@ -402,9 +411,10 @@ static size_t media_body(char *bytes,size_t size,size_t count,void *ctx) {
 static int media_progress(void *ctx,curl_off_t a,curl_off_t b,curl_off_t c,curl_off_t d) {
     MediaTransfer *m=ctx;
     if(progress(m->account,a,b,c,d)) return 1;
+    if(m->range_closing && __atomic_load_n(m->range_closing,__ATOMIC_ACQUIRE)) return 1;
     const uint64_t now=media_millis();
     if(startup_pending(m->connection) && !m->stop) {
-        if(now<m->connection->startup_deadline) return 0;
+        if(now<startup_end(m->connection)) return 0;
         m->timeout=1;
         return 1;
     }
@@ -451,7 +461,7 @@ static PlexDiscoveryIO pms_request(PlexDiscoveryAccount *account,const PlexResou
     if(account->cancelled && __atomic_load_n(account->cancelled,__ATOMIC_ACQUIRE)) { diagnostic(account,PLEX_PROBE_CANCEL_ACK,0); diagnostic(account,PLEX_PROBE_RESULT,0); return PLEX_DISC_IO_CANCELLED; }
     long startup_remaining=0;
     if(media && !media->stop && startup_pending(media->connection)) {
-        const uint64_t now=media_millis(),deadline=media->connection->startup_deadline;
+        const uint64_t now=media_millis(),deadline=startup_end(media->connection);
         if(now>=deadline) return PLEX_DISC_IO_TIMEOUT;
         startup_remaining=(long)(deadline-now);
     }
@@ -583,6 +593,12 @@ static PlexDiscoveryIO pms_request(PlexDiscoveryAccount *account,const PlexResou
     // The progress callback enforces the startup deadline while the gate is
     // closed and stops applying it as soon as normal playback can begin.
     if(startup_remaining && !media->write) timeout=startup_remaining;
+    if(media && media->range_deadline) {
+        const uint64_t now=media_millis();
+        if(now>=media->range_deadline) { result=PLEX_DISC_IO_TIMEOUT; goto done; }
+        const uint64_t remaining=media->range_deadline-now;
+        if(remaining<(uint64_t)timeout) timeout=(long)remaining;
+    }
     OPT(CURLOPT_TIMEOUT_MS,timeout);
     OPT(CURLOPT_NOSIGNAL,1L);
     if(media && (media->timeline || media->delegation)) {
@@ -629,6 +645,11 @@ static PlexDiscoveryIO pms_request(PlexDiscoveryAccount *account,const PlexResou
           media->callback_count+=buf.callbacks;
           media->callback_bytes+=buf.callback_bytes;
           if(buf.callback_max>media->callback_max) media->callback_max=buf.callback_max;
+      }
+      if(media && media->range) {
+          curl_off_t first=0;
+          if(curl_easy_getinfo(curl,CURLINFO_STARTTRANSFER_TIME_T,&first)==CURLE_OK && first>0)
+              media->first_byte_ms=(uint64_t)first/1000;
       }
       if(media && (media->write || media->range)) {
           long connects=0;
@@ -776,12 +797,7 @@ PlexDiscoveryIO plex_media_prepare_http(PlexLibraryServer *server,const char *ca
     return plex_media_http_server_fallback(server);
 }
 
-enum { PART_BLOCK=512*1024, PART_WINDOW=2*PART_BLOCK, PART_WINDOWS=3, PART_OPEN_LIMIT=128 };
-typedef struct {
-    uint64_t offset,used_at;
-    size_t length;
-    char data[PART_WINDOW+1];
-} PartWindow;
+enum { PART_OPEN_LIMIT=128, PART_PREFILL_TIMEOUT_MS=35000 };
 struct PlexPartReader {
     const PlexLibraryServer *server;
     PlexTransportStats *stats;
@@ -794,20 +810,12 @@ struct PlexPartReader {
     uint64_t payload,previous_end;
     int opening;
     PlexDiscoveryIO error;
-    // Only the fetch thread accesses curl while its destination is reserved.
-    PartWindow *pending,*spill;
-    unsigned last_fill_ms;
-    uint64_t pending_offset, dispatch_at, read_wait_us;
-    int async_failed, fetch_finished;
-#ifdef __PPU__
-    sys_ppu_thread_t fetch_thread;
-#else
-    pthread_t fetch_thread;
-#endif
-    PartWindow windows[PART_WINDOWS];
+    uint64_t read_wait_us, prefill_deadline;
+    PlexRangeCache cache;
 };
 
-static int part_window_fill(PlexPartReader *reader,PartWindow *window,uint64_t position,size_t span) {
+static int part_window_fill(PlexPartReader *reader,PartWindow *window,PartWindow *spill,
+                            uint64_t position,size_t span) {
     if(reader->opening) {
         const uint64_t elapsed=media_millis()-reader->opening_at;
         if(elapsed>=20000 || reader->reads>=PART_OPEN_LIMIT) {
@@ -831,15 +839,21 @@ static int part_window_fill(PlexPartReader *reader,PartWindow *window,uint64_t p
     transfer.stats=reader->stats;
     transfer.range=&range;
     transfer.range_spec=spec;
-    transfer.spill=reader->spill?reader->spill->data:NULL;
+    transfer.spill=spill?spill->data:NULL;
+    transfer.range_closing=&reader->cache.closing;
+    transfer.range_deadline=reader->prefill_deadline;
     transfer.range_etag=reader->etag;
     size_t length=0;
     ++reader->reads;
     const uint64_t began=media_millis();
+    if(reader->stats)
+        __atomic_store_n(&reader->stats->range_busy_since_ms,(unsigned)began,__ATOMIC_RELEASE);
     reader->error=pms_request(&reader->account,&reader->server->connection,
         reader->server->identifier,NULL,media_token(reader->server,reader->scheme),
         window->data,sizeof window->data,
         &length,NULL,&transfer,NULL,NULL);
+    if(reader->stats)
+        __atomic_store_n(&reader->stats->range_busy_since_ms,0,__ATOMIC_RELEASE);
     publish_socket_stats(reader->stats,&reader->connection);
     if(reader->stats) {
         __atomic_add_fetch(&reader->stats->callback_count,transfer.callback_count,__ATOMIC_RELAXED);
@@ -860,26 +874,26 @@ static int part_window_fill(PlexPartReader *reader,PartWindow *window,uint64_t p
     }
     if(!reader->size) reader->size=range.total;
     if(reader->reads==1) strcpy(reader->etag,range.etag);
-    reader->last_fill_ms=(unsigned)(media_millis()-began);
     if(reader->stats) {
         const uint64_t end=media_millis();
         reader->payload+=length;
+        __atomic_add_fetch(&reader->stats->payload_bytes_total,(uint64_t)length,__ATOMIC_RELAXED);
         const uint64_t elapsed=end-reader->opening_at;
         __atomic_store_n(&reader->stats->payload_kbps,elapsed?(unsigned)(reader->payload*8/elapsed):0,__ATOMIC_RELAXED);
         __atomic_store_n(&reader->stats->request_gap_ms,reader->previous_end?(unsigned)(began-reader->previous_end):0,__ATOMIC_RELAXED);
         __atomic_store_n(&reader->stats->new_connections,transfer.new_connections,__ATOMIC_RELAXED);
         reader->previous_end=end;
-        __atomic_store_n(&reader->stats->range_last_ms,(unsigned)(media_millis()-began),__ATOMIC_RELAXED);
+        __atomic_store_n(&reader->stats->range_last_ms,(unsigned)(end-began),__ATOMIC_RELAXED);
+        __atomic_store_n(&reader->stats->first_body_ms,(unsigned)transfer.first_byte_ms,__ATOMIC_RELAXED);
+        if(!reader->opening && span==PART_BLOCK)
+            __atomic_add_fetch(&reader->stats->range_sparse_requests,1,__ATOMIC_RELAXED);
         __atomic_store_n(&reader->stats->range_last_bytes,(unsigned)length,__ATOMIC_RELAXED);
         __atomic_store_n(&reader->stats->range_requests,(unsigned)reader->reads,__ATOMIC_RELEASE);
     }
-    window->offset=position;
-    window->length=length>PART_WINDOW?PART_WINDOW:length;
-    if(reader->spill) {
-        reader->spill->offset=position+window->length;
-        reader->spill->length=length-window->length;
+    if(reader->opening) {
+        window->offset=position;
+        window->length=length;
     }
-
     return 1;
 }
 
@@ -906,7 +920,17 @@ PlexDiscoveryIO plex_part_open(const PlexLibraryServer *server,const char *ca,vo
     magnolia_play_event(MAG_RANGE_STARTUP,PLEX_RANGE_IDENTITY,rc,(int)(media_millis()-verify_started));
     if(rc!=PLEX_DISC_IO_OK) return rc;
     PlexPartReader *reader=calloc(1,sizeof *reader);
-    if(!reader) return PLEX_DISC_IO_SETUP;
+    if(!reader) {
+        magnolia_play_event(MAG_RANGE_CACHE,-1,PART_WINDOWS,0);
+        return PLEX_DISC_IO_SETUP;
+    }
+    if(stats) {
+        __atomic_store_n(&stats->range_target,PART_FORWARD,__ATOMIC_RELAXED);
+        __atomic_store_n(&stats->range_capacity,PART_WINDOWS*PART_WINDOW,__ATOMIC_RELEASE);
+    }
+#ifdef __PPU__
+    playback_memory_sample(PLAY_MEMORY_RANGE);
+#endif
     reader->account=account;
     reader->server=server;
     reader->stats=stats;
@@ -916,7 +940,7 @@ PlexDiscoveryIO plex_part_open(const PlexLibraryServer *server,const char *ca,vo
     reader->opening=1;
     reader->opening_at=media_millis();
     reader->connection.curl=curl_easy_init();
-    if(!reader->connection.curl || !part_window_fill(reader,&reader->windows[0],0,PART_BLOCK)) {
+    if(!reader->connection.curl || !part_window_fill(reader,&reader->cache.windows[0],NULL,0,PART_BLOCK)) {
         rc=reader->connection.curl?reader->error:PLEX_DISC_IO_SETUP;
         plex_part_close(reader);
         return rc;
@@ -926,139 +950,46 @@ PlexDiscoveryIO plex_part_open(const PlexLibraryServer *server,const char *ca,vo
     return PLEX_DISC_IO_OK;
 }
 
-#ifdef __PPU__
-static void fetch_next_window(void *context) {
-#else
-static void *fetch_next_window(void *context) {
-#endif
+static int fetch_window(void *context,PartWindow *first,PartWindow *second,uint64_t offset,size_t span) {
     PlexPartReader *reader=context;
-    if(reader->stats) __atomic_store_n(&reader->stats->dispatch_us,
-        (unsigned)(plex_media_micros()-reader->dispatch_at),__ATOMIC_RELAXED);
-    if(!part_window_fill(reader,reader->pending,reader->pending_offset,reader->spill?2*PART_WINDOW:PART_WINDOW))
-        reader->pending->length=0;
-    // Last access by this thread, including the cancellation and error paths.
-    __atomic_store_n(&reader->fetch_finished,1,__ATOMIC_RELEASE);
-#ifdef __PPU__
-    sysThreadExit(0);
-#else
-    return NULL;
-#endif
-}
-
-static void finish_prefetch(PlexPartReader *reader) {
-    if(!reader->pending) return;
-#ifdef __PPU__
-    uint64_t status;
-    int joined=sysThreadJoin(reader->fetch_thread,&status);
-#else
-    int joined=pthread_join(reader->fetch_thread,NULL);
-#endif
-    if(joined) {
-        // A join error alone cannot release curl or the reserved window.
-        while(!__atomic_load_n(&reader->fetch_finished,__ATOMIC_ACQUIRE)) usleep(1000);
-        reader->async_failed=1;
-    }
-    if(reader->spill) reader->spill->used_at=++reader->touches;
-    reader->spill=NULL;
-    reader->pending->used_at=++reader->touches;
-    reader->pending=NULL;
-}
-
-static void prefetch_after(PlexPartReader *reader,PartWindow *current) {
-    if(reader->opening || reader->async_failed) return;
-    if(reader->pending) {
-        if(!__atomic_load_n(&reader->fetch_finished,__ATOMIC_ACQUIRE)) return;
-        finish_prefetch(reader);
-        if(reader->async_failed || reader->error!=PLEX_DISC_IO_OK) return;
-    }
-    if(reader->error!=PLEX_DISC_IO_OK) return;
-    uint64_t next=current->offset+current->length;
-    if(next>=reader->size) return;
-    PartWindow *ahead=NULL;
-    for(int i=0;i<PART_WINDOWS;++i) {
-        PartWindow *w=&reader->windows[i];
-        if(w->offset==next && w->length) {
-            ahead=w;
-            next+=w->length;
-            break;
-        }
-    }
-    if(next>=reader->size) return;
-    PartWindow *victim=NULL;
-    for(int i=0;i<PART_WINDOWS;++i) {
-        PartWindow *w=&reader->windows[i];
-        if(w->offset==next && w->length) return;
-        if(w!=current && w!=ahead && (!victim || w->used_at<victim->used_at)) victim=w;
-    }
-    __atomic_store_n(&reader->fetch_finished,0,__ATOMIC_RELAXED);
-    reader->pending=victim;
-    // A sequential request can span both free windows. Keep the current
-    // window readable and publish neither destination until 206 validation.
-    if(!ahead && current->length==PART_WINDOW && reader->last_fill_ms<3000 &&
-       reader->size-next>PART_WINDOW) {
-        for(int i=0;i<PART_WINDOWS;++i)
-            if(&reader->windows[i]!=current && &reader->windows[i]!=victim)
-                reader->spill=&reader->windows[i];
-    }
-    reader->pending_offset=next;
-    reader->dispatch_at=plex_media_micros();
-#ifdef __PPU__
-    char name[]="magnolia_range";
-    int rc=sysThreadCreate(&reader->fetch_thread,fetch_next_window,reader,1500,96*1024,THREAD_JOINABLE,name);
-#else
-    int rc=pthread_create(&reader->fetch_thread,NULL,fetch_next_window,reader);
-#endif
-    if(rc) { reader->spill=NULL; reader->pending=NULL; reader->async_failed=1; }
+    if(__atomic_load_n(&reader->cache.prefilled,__ATOMIC_ACQUIRE)) reader->prefill_deadline=0;
+    return part_window_fill(reader,first,second,offset,span);
 }
 
 uint64_t plex_part_wait_us(const PlexPartReader *reader) { return reader->read_wait_us; }
 
 static void record_read_wait(PlexPartReader *reader,uint64_t began) {
     reader->read_wait_us+=plex_media_micros()-began;
-    if(reader->stats) __atomic_store_n(&reader->stats->read_wait_ms,
-        (unsigned)(reader->read_wait_us/1000),__ATOMIC_RELAXED);
+    if(reader->stats) {
+        __atomic_store_n(&reader->stats->read_wait_ms,(unsigned)(reader->read_wait_us/1000),__ATOMIC_RELAXED);
+    }
 }
 
 int plex_part_read(void *context,uint64_t position,uint8_t *out,int count) {
     PlexPartReader *reader=context;
-    if(!reader || !out || count<0 || (!reader->pending && reader->error!=PLEX_DISC_IO_OK)) return -1;
-    if(reader->account.cancelled && __atomic_load_n(reader->account.cancelled,__ATOMIC_ACQUIRE)) {
-        finish_prefetch(reader);
-        reader->error=PLEX_DISC_IO_CANCELLED;
-        return -1;
-    }
+    if(!reader || !out || count<0) return -1;
+    if(!reader->opening)
+        return plex_range_cache_read(&reader->cache, position, out, count,
+            &reader->read_wait_us, plex_media_micros);
+    if(reader->error!=PLEX_DISC_IO_OK) return -1;
     int copied=0;
     while(copied<count && position<reader->size) {
-        const uint64_t aligned=position-position%PART_BLOCK;
-        PartWindow *entry=NULL,*victim=&reader->windows[0];
-        int sequential=0;
+        PartWindow *entry=NULL,*victim=&reader->cache.windows[0];
         for(int i=0;i<PART_WINDOWS;++i) {
-            PartWindow *window=&reader->windows[i];
-            if(window==reader->pending || window==reader->spill) continue;
+            PartWindow *window=&reader->cache.windows[i];
             if(position>=window->offset && position-window->offset<window->length) { entry=window; break; }
-            if(window->length && window->offset+window->length==aligned) sequential=1;
-            if(!reader->pending && window->used_at<victim->used_at) victim=window;
-        }
-        if(!entry && reader->pending) {
-            const uint64_t began=plex_media_micros();
-            finish_prefetch(reader);
-            record_read_wait(reader,began);
-            if(reader->error!=PLEX_DISC_IO_OK) return -1;
-            continue;
+            if(window->used_at<victim->used_at) victim=window;
         }
         if(!entry) {
-            // Sparse headers and seek probes keep a small read; sustained
-            // streaming amortizes HTTP latency on the already reused TLS link.
-            const size_t span=!reader->opening && sequential?PART_WINDOW:PART_BLOCK;
             const uint64_t began=plex_media_micros();
-            int ok=part_window_fill(reader,victim,aligned,span);
+            const uint64_t aligned=position-position%PART_BLOCK;
+            int ok=part_window_fill(reader,victim,NULL,aligned,PART_BLOCK);
             record_read_wait(reader,began);
             if(!ok) return -1;
             entry=victim;
         }
         size_t offset=(size_t)(position-entry->offset), bytes=entry->length-offset;
         if(bytes>(size_t)(count-copied)) bytes=(size_t)(count-copied);
-        if(offset+bytes>=entry->length/4) prefetch_after(reader,entry);
         memcpy(out+copied,entry->data+offset,bytes);
         entry->used_at=++reader->touches;
         copied+=(int)bytes;
@@ -1066,18 +997,47 @@ int plex_part_read(void *context,uint64_t position,uint8_t *out,int count) {
     }
     return copied;
 }
-void plex_part_started(PlexPartReader *reader) {
-    if(!reader) return;
+
+PlexDiscoveryIO plex_part_started(PlexPartReader *reader,uint64_t cursor) {
+    reader->prefill_deadline=media_millis()+PART_PREFILL_TIMEOUT_MS;
     reader->opening=0;
-#ifdef PLEX_TEST_NBIO
-    reader->async_failed=getenv("MAGNOLIA_TEST_SERIAL")!=NULL;
-#endif
+    if(reader->stats) {
+        __atomic_store_n(&reader->stats->range_position,cursor,__ATOMIC_RELAXED);
+        __atomic_store_n(&reader->stats->range_failed,0,__ATOMIC_RELEASE);
+    }
+    if(!plex_range_cache_start(&reader->cache,cursor,reader->size,reader->account.cancelled,
+        reader->stats?&reader->stats->range_coverage:NULL,
+        reader->stats?&reader->stats->range_failed:NULL,fetch_window,reader))
+        return PLEX_DISC_IO_SETUP;
+    if(!plex_range_cache_wait(&reader->cache)) return plex_part_error(reader);
+    return PLEX_DISC_IO_OK;
 }
-PlexDiscoveryIO plex_part_error(const PlexPartReader *reader) { return reader->pending?PLEX_DISC_IO_OK:reader->error; }
+
+void plex_part_position(PlexPartReader *reader,uint64_t cursor) {
+    plex_range_cache_position(&reader->cache,cursor);
+    if(reader->stats) {
+        __atomic_store_n(&reader->stats->range_position,cursor,__ATOMIC_RELAXED);
+        __atomic_store_n(&reader->stats->read_wait_ms,(unsigned)(reader->read_wait_us/1000),__ATOMIC_RELAXED);
+    }
+}
+
+PlexDiscoveryIO plex_part_error(PlexPartReader *reader) {
+    if(reader->account.cancelled && __atomic_load_n(reader->account.cancelled,__ATOMIC_ACQUIRE))
+        return PLEX_DISC_IO_CANCELLED;
+    if(reader->opening) return reader->error;
+    if(!plex_range_cache_failed(&reader->cache)) return PLEX_DISC_IO_OK;
+    return reader->error==PLEX_DISC_IO_OK?PLEX_DISC_IO_SETUP:reader->error;
+}
+
 void plex_part_close(PlexPartReader *reader) {
     if(!reader) return;
-    finish_prefetch(reader);
+    const uint64_t began=media_millis();
+    plex_range_cache_close(&reader->cache);
     if(reader->connection.curl) curl_easy_cleanup(reader->connection.curl);
+    magnolia_play_event(MAG_RANGE_CLOSE,(int)(media_millis()-began),
+        reader->account.cancelled && __atomic_load_n(reader->account.cancelled,__ATOMIC_ACQUIRE),
+        (int)(reader->read_wait_us/1000));
+    if(reader->stats) __atomic_store_n(&reader->stats->range_capacity,0,__ATOMIC_RELEASE);
     free(reader);
 }
 
@@ -1397,7 +1357,7 @@ static PlexDiscoveryIO fetch_media(MediaConnection *connection,PlexDiscoveryAcco
         uint64_t previous_end=0;
         for(;;) {
             if(cancelled && __atomic_load_n(cancelled,__ATOMIC_ACQUIRE)) { result=PLEX_DISC_IO_CANCELLED; break; }
-            if(startup_pending(connection) && media_millis()>=connection->startup_deadline) {
+            if(startup_pending(connection) && media_millis()>=startup_end(connection)) {
                 result=PLEX_DISC_IO_TIMEOUT;
                 break;
             }
@@ -1513,14 +1473,16 @@ static PlexDiscoveryIO fetch_media(MediaConnection *connection,PlexDiscoveryAcco
 hls_finished:
     if(result==PLEX_DISC_IO_TIMEOUT && startup_pending(connection)) {
         const uint64_t now=media_millis();
-        if(now>=startup_limit)
+        if(gated && stats->hls_fill_deadline)
+            diag->reason=PLEX_REASON_HLS_BUFFER;
+        else if(now>=startup_limit)
             diag->reason=PLEX_REASON_HLS_BUDGET;
         else if(connection->startup_deadline!=startup_limit)
             diag->reason=PLEX_REASON_HLS_INIT;
     }
     connection->startup_deadline=startup_limit;
     if(stats && plan->media_scheme==PLEX_MEDIA_HTTP && plex_media_can_retry_https(result) &&
-       diag->reason!=PLEX_REASON_HLS_BUDGET)
+       diag->reason!=PLEX_REASON_HLS_BUDGET && diag->reason!=PLEX_REASON_HLS_BUFFER)
         __atomic_store_n(&stats->http_input_failed,1,__ATOMIC_RELEASE);
     hls_phase(connection,-(1+(int)result));
     return result;

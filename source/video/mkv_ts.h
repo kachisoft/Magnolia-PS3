@@ -86,6 +86,7 @@ void mkv_ts_close(MkvTs *t);
 void mkv_ts_release(void);
 
 typedef struct { uint32_t video_frames, audio_frames, dropped_oversize, dropped_damaged; } MkvTsStats;
+uint64_t mkv_ts_next_offset(const MkvTs *t);
 void mkv_ts_stats(const MkvTs *t, MkvTsStats *out);
 
 #ifdef __cplusplus

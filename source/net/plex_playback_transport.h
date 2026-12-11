@@ -24,6 +24,11 @@ typedef struct {
     int (*startup_segment)(int sequence,unsigned media_ms,unsigned body_bytes);
     uint64_t hls_began_ms;
     PlexHlsAudioAttempt hls_audio_attempt;
+    uint64_t range_coverage; /* target bytes in high word, validated unread bytes in low word */
+    unsigned range_failed;
+    uint64_t hls_fill_deadline; /* Owned by the synchronous HLS transfer and its sink. */
+    unsigned range_capacity, range_target, range_sparse_requests, range_busy_since_ms;
+    uint64_t range_position;
 } PlexTransportStats; /* Published by the transfer thread using atomic stores. */
 uint64_t plex_media_micros(void);
 int plex_media_http_available(const PlexLibraryServer *server);
@@ -31,7 +36,7 @@ PlexDiscoveryIO plex_media_prepare_http(PlexLibraryServer *server,const char *ca
 PlexDiscoveryIO plex_media_http_server_fallback(const PlexLibraryServer *server);
 typedef enum {
     PLEX_RANGE_IDENTITY=1, PLEX_RANGE_OPEN, PLEX_RANGE_CONTAINER,
-    PLEX_RANGE_TRACKS, PLEX_RANGE_SEEK, PLEX_RANGE_PREFIX
+    PLEX_RANGE_TRACKS, PLEX_RANGE_SEEK, PLEX_RANGE_PREFIX, PLEX_RANGE_PREFILL
 } PlexRangeStartup;
 static inline int plex_media_can_retry_https(PlexDiscoveryIO error) {
     return error!=PLEX_DISC_IO_OK && error!=PLEX_DISC_IO_CANCELLED &&
@@ -47,8 +52,9 @@ PlexDiscoveryIO plex_part_open(const PlexLibraryServer *server,const char *ca,
     volatile int *cancelled,const char *path,const char *session,PlexMediaScheme scheme,PlexTransportStats *stats,
     PlexPartReader **out,uint64_t *size);
 int plex_part_read(void *reader,uint64_t position,uint8_t *out,int size);
-void plex_part_started(PlexPartReader *reader);
-PlexDiscoveryIO plex_part_error(const PlexPartReader *reader);
+PlexDiscoveryIO plex_part_started(PlexPartReader *reader,uint64_t cursor);
+void plex_part_position(PlexPartReader *reader,uint64_t cursor);
+PlexDiscoveryIO plex_part_error(PlexPartReader *reader);
 void plex_part_close(PlexPartReader *reader);
 typedef enum { PLEX_TIMELINE_NONE, PLEX_TIMELINE_PLAYING, PLEX_TIMELINE_PAUSED,
                PLEX_TIMELINE_BUFFERING, PLEX_TIMELINE_STOPPED } PlexTimelineState;

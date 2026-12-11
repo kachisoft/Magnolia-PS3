@@ -5,7 +5,8 @@
 #include "segments.h"
 #include "chapters.h"
 #include "autoskip.h"
-#include "statsovl.h"        // R3's show / hide lasts one playback
+#include "statsovl.h"
+#include "scrub_motion.h"
 #include "audio_bitstream.h"
 #include "audio_out.h"
 #include "native_audio.h"
@@ -910,6 +911,7 @@ void show_player_run(const JFItem *item, u32 resume_secs,
     // manual SELECT prompt.
     bool auto_next      = have_next && strcmp(item->type, "Episode") == 0;
     bool in_auto_window = false;   // last frame was inside the countdown
+    bool hls_recovery_timeout=false;
     bool user_stopped   = false;   // START pressed (never auto-advance)
     uint64_t plex_exit_deadline=0;
     bool plex_exit_hint=false;
@@ -1172,7 +1174,7 @@ void show_player_run(const JFItem *item, u32 resume_secs,
 
     // The buffering presentation starts here and runs until the first frame.
     // It reuses the detail page's artwork, which is still in video memory.
-    if (!buffering_active()) buffering_begin(plex && plex_choices->transition_in?"":item->id,item->name);
+    if (!buffering_active()) buffering_begin(plex && plex_choices->transition_in?"":item->id,item->name,plex);
     player_startup_step(item->name, TR("Preparing"), TR("Initializing decoder..."));
 
     // Release the UI thumbnail cache (joins its fetch thread, frees ~15 MB
@@ -1510,7 +1512,10 @@ void show_player_run(const JFItem *item, u32 resume_secs,
             audio_limit_eac3_pcm(audio_out_eac3_pcm_channels(&output,audio_output_channels()));
         }
     }
-    if(plex && plex_settings.advanced) player_stats_sample_audio_output();
+    if(plex) {
+        player_stats_sample_audio_output();
+        playback_memory_sample(PLAY_MEMORY_DECODERS);
+    }
 
     // ---- Pre-roll: fill the read-ahead ring before the picture starts ----
     //
@@ -1607,11 +1612,13 @@ void show_player_run(const JFItem *item, u32 resume_secs,
     player_flip_resync();
     bool flip_queued  = false;
     PlexRebuffer plex_rebuffer;
+    u64 next_buffer_feedback=0;
     PlexPlaybackDiagSchedule plex_diag_schedule;
     uint64_t plex_diag_payload_bytes=0;
     unsigned plex_diag_blocked_ms=0;
     unsigned plex_diag_read_bytes=0;
     uint32_t plex_diag_sample_ms=0;
+    u64 next_memory_sample=0;
     bool plex_diag_sample_initialized=false;
     auto log_plex_snapshot=[&](bool buffering,bool force=false) {
         const uint32_t now=(uint32_t)(plex_media_micros()/1000);
@@ -1645,11 +1652,25 @@ void show_player_run(const JFItem *item, u32 resume_secs,
         magnolia_event(MAG_STREAM_CALLBACK,(int)metrics.transport.body_processing_ms,
             (int)blocked_delta,callback_state);
         magnolia_event(MAG_STREAM_BUFFER,(int)(metrics.buffered/1024),
-            PLEX_STREAM_CAP/1024,0);
+            (int)(plex_play_capacity()/1024),(int)plex_play_session_underruns());
         magnolia_event(MAG_STREAM_DECODE_BUFFER,ring_packets*TS_PACKET_SIZE/1024,
             decode_ring_cap()*TS_PACKET_SIZE/1024,(int)pcr_breaks);
         magnolia_event(MAG_STREAM_QUEUES,adec_pes_pending(),adec_pcm_available(),jbuf_count());
-        magnolia_event(MAG_STREAM_STATE,accepted.kbps,(int)meminfo_avail_kb(),(int)metrics.route);
+        u32 memory,low;
+        const bool memory_valid=playback_memory_read(&memory,&low);
+        magnolia_event(MAG_STREAM_STATE,accepted.kbps,memory_valid?(int)memory:-1,(int)metrics.route);
+        if(accepted.range_transport) {
+            const auto &range=metrics.transport;
+            const int active=range.range_busy_since_ms?(int32_t)(now-range.range_busy_since_ms):0;
+            const unsigned body=range.range_last_ms>range.first_body_ms?range.range_last_ms-range.first_body_ms:0;
+            magnolia_event(MAG_RANGE_DELIVERY,range.first_body_ms,body,active>0?active:0);
+            magnolia_event(MAG_RANGE_SCHEDULE,range.request_gap_ms,range.new_connections,range.range_sparse_requests);
+            player_stats_range_position(range.range_position,player_position_us(ps)/1000,
+                ps.frame_count>0 && !ps.paused && !buffering);
+            const uint64_t coverage=range.range_coverage;
+            magnolia_event(MAG_RANGE_CACHE,(int)((uint32_t)coverage/1024),
+                (int)((coverage>>32)/1024),(int)metrics.transport.read_wait_ms);
+        }
         magnolia_event(MAG_STREAM_BITRATE,accepted.source_container_kbps,
             accepted.source_kbps,accepted.kbps);
         magnolia_event(MAG_STREAM_CEILING,metrics.video_target_kbps,metrics.media_ceiling_kbps,accepted.media_scheme);
@@ -1682,6 +1703,7 @@ void show_player_run(const JFItem *item, u32 resume_secs,
         plex_diag_schedule.was_buffering=plex_rebuffer.holding();
     }
     const unsigned plex_reserve = plex ? (unsigned)plex_play_accepted_plan().kbps * 250u : 0;
+    PlexSeekRepeat plex_seek_repeat;
     bool was_paused   = false;
     bool was_hud      = false;
     int  pause_settle = 0;   // frames still to draw after a pause-state or bar change
@@ -1736,8 +1758,13 @@ void show_player_run(const JFItem *item, u32 resume_secs,
             ps.playing=false;
             break;
         }
+        if(plex && frame_time>=next_memory_sample) {
+            playback_memory_sample(PLAY_MEMORY_PERIODIC);
+            next_memory_sample=frame_time+500000;
+        }
         if(plex && !reported_first_frame && ps.frame_count>0) {
             reported_first_frame=true;
+            plex_play_mark_presenting();
             magnolia_event(MAG_PLAYER_STAGE,20,1);
             if(plex_choices->subtitle_route_notice && plex_choices->audio_route_notice)
                 hud_set_banner("Selected tracks unavailable","Using default audio with subtitles off",frame_time+3500000);
@@ -1812,12 +1839,12 @@ void show_player_run(const JFItem *item, u32 resume_secs,
             }
         }
         next_popup = next_badge_update(next_popup, auto_secs);
-        if (next_popup && BTN_PRESSED(select)) {
+        if (plex && BTN_PRESSED(select)) {
+            statsovl_toggle_shown();
+        } else if (next_popup && BTN_PRESSED(select)) {
             plog("playing=0 reason=next_item");
             s_next_requested = true;
             ps.playing = false;
-        } else if (plex && BTN_PRESSED(select)) {
-            statsovl_toggle_shown();
         } else if (BTN_PRESSED(select)) {
             picture_cycle_aspect();       // Fit / Fill / Stretch
         }
@@ -1862,19 +1889,22 @@ void show_player_run(const JFItem *item, u32 resume_secs,
         }
         bool confirm_plex_seek=false;
         if(plex && ps.total_secs) {
-            if(!hud_scrub_focused() || (ps.plex_preview_ms>=0 && BTN_PRESSED(circle))) {
+            const bool seeking=hud_scrub_focused() && !BTN_PRESSED(circle);
+            const int direction=seeking?(int)btn_cur.right-(int)btn_cur.left:0;
+            const int step=plex_seek_repeat.tick(direction,frame_time,NAV_DELAY_US,NAV_REPEAT_US);
+            if(!seeking) {
                 if(ps.plex_preview_ms>=0 && BTN_PRESSED(circle)) act=HUD_ACTION_NONE;
                 ps.plex_preview_ms=-1;
                 ps.seek.pending_secs=0;
             } else if(hud_is_visible()) {
-                const int step=(int)BTN_REPEAT(right)-(int)BTN_REPEAT(left);
                 const s64 current=(s64)(player_position_us(ps)/1000);
                 if(step) {
-                    const s64 target=(ps.plex_preview_ms<0?current:ps.plex_preview_ms)+step*10000;
+                    const s64 target=(ps.plex_preview_ms<0?current:ps.plex_preview_ms)+(s64)step*10000;
                     ps.plex_preview_ms=plex_clamp_seek_ms(target,session_plan.media_duration_ms);
                 }
                 if(ps.plex_preview_ms>=0 && act==HUD_ACTION_TOGGLE_PAUSE && BTN_PRESSED(cross)) {
                     confirm_plex_seek=true;
+                    plex_seek_repeat={};
                     act=HUD_ACTION_NONE;
                 }
             }
@@ -2114,10 +2144,8 @@ void show_player_run(const JFItem *item, u32 resume_secs,
             }
         }
 
-        if (act == HUD_ACTION_TOGGLE_PAUSE && !live) {
-            const bool automatic=plex && plex_rebuffer.holding();
-            if(automatic) plex_rebuffer.manual_pause(timing_get_us());
-            else ps.paused = !ps.paused;
+        if (act == HUD_ACTION_TOGGLE_PAUSE && !live && !(plex && plex_rebuffer.holding())) {
+            ps.paused = !ps.paused;
             { sys_ppu_thread_t cur_tid = 0;
               sysThreadGetId(&cur_tid);
               char buf[128];
@@ -2146,12 +2174,23 @@ void show_player_run(const JFItem *item, u32 resume_secs,
             // finished moving its burst into the reserve. Only relax the
             // target once both the adapter and downstream queues back up.
             const bool downstream_full=pictures>=jbuf_cap() && !adec_pes_queue_hungry();
-            const bool adapter_full=adapter>=PLEX_STREAM_CAP-PLEX_TS_PACKET;
+            const unsigned adapter_capacity=plex_play_capacity();
+            const bool adapter_full=adapter_capacity && adapter>=adapter_capacity-PLEX_TS_PACKET;
             const unsigned buffered=adapter+(unsigned)queued*TS_PACKET_SIZE;
             reserve=PlexRebuffer::recovery_reserve(reserve,buffered,adapter_full,downstream_full);
+            const uint64_t range= session_plan.range_transport ? plex_play_range_coverage() : 0;
+            const bool forward_ready=session_plan.range_transport?
+                (uint32_t)range>=range>>32:adapter>=PLEX_HLS_TARGET;
+            if(!session_plan.range_transport && was_buffering && !plex_play_input_ended() &&
+               now-plex_rebuffer.holding_since>=(u64)PLEX_HLS_REFILL_MS*1000) {
+                magnolia_event(MAG_PLAY_BUFFER,-2,(int)(adapter/1024),PLEX_HLS_TARGET/1024);
+                hls_recovery_timeout=true;
+                user_stopped=true;
+                break;
+            }
             const bool buffering=plex_rebuffer.update(now,!ps.paused,plex_play_input_ended(),
                 buffered,reserve,pictures,
-                pcm>=1024,adapter>=128*1024);
+                pcm>=1024,adapter>=128*1024 && forward_ready);
             if(buffering!=was_buffering) {
                 ps.paused=buffering;
                 const auto transport=plex_play_stats().transport;
@@ -2163,7 +2202,19 @@ void show_player_run(const JFItem *item, u32 resume_secs,
                 }
                 magnolia_event(MAG_QUEUE_SAMPLE,queued*TS_PACKET_SIZE/1024,jbuf_count(),adec_pcm_available());
                 if(buffering) player_stats_on_plex_rebuffer();
-                hud_set_banner(buffering?"Buffering Plex video":nullptr,nullptr,buffering?now+1500000:0);
+                next_buffer_feedback=0;
+                if(!buffering) hud_set_banner(nullptr,nullptr,0);
+            }
+            if(buffering && now>=next_buffer_feedback) {
+                const unsigned goal=session_plan.range_transport?(unsigned)(range>>32):PLEX_HLS_TARGET;
+                const unsigned forward=session_plan.range_transport?(uint32_t)range:adapter;
+                char message[48];
+                if(goal && forward<goal)
+                    snprintf(message,sizeof message,"Buffering Plex video (%u%%)",forward*100/goal);
+                else
+                    snprintf(message,sizeof message,"Buffering Plex video");
+                hud_set_banner(message,nullptr,now+1500000);
+                next_buffer_feedback=now+1000000;
             }
             if(audio_clock_valid()) {
                 plex_play_timeline(buffering?PLEX_TIMELINE_BUFFERING:ps.paused?PLEX_TIMELINE_PAUSED:
@@ -2373,7 +2424,6 @@ void show_player_run(const JFItem *item, u32 resume_secs,
     segments_stop();
     picture_session_end();
     ttf_extra_fonts_release();   // the subtitle-script faces go back to the menus
-    statsovl_session_end();      // R3's show / hide was for this playback
     player_release_cue_texture();
     hud_shutdown();
 
@@ -2535,7 +2585,10 @@ void show_player_run(const JFItem *item, u32 resume_secs,
         buffering_finish(false);     // quick fade; leaves its last flip pending
         flip_queued = true;
     }
-    if (ps.frame_count == 0 && running && !user_stopped && !s_next_requested &&
+    if(hls_recovery_timeout && running) {
+        show_error("Playback stalled","Plex did not refill the playback buffer in time.");
+        ui_restore_rsx_state();
+    } else if (ps.frame_count == 0 && running && !user_stopped && !s_next_requested &&
         !(plex && plex_choices->retry_https)) {
         // Not one picture reached the screen: without this it just looks
         // like the player gave up and went back to the menu.
@@ -2546,6 +2599,7 @@ void show_player_run(const JFItem *item, u32 resume_secs,
                                 : TR("The stream ended before the first picture."));
         ui_restore_rsx_state();
     }
+    if(plex) playback_memory_sample(PLAY_MEMORY_DECODERS_CLOSED);
     crash_log("p19 done");
     plog("show_player: done");
     lc_logf("show_player: RETURN to UI (caller's screen, e.g. Home) frames=%d", ps.frame_count);
@@ -2597,7 +2651,6 @@ int show_plex_player(const char *title,int id,int duration_ms,bool episode,const
     snprintf(item.id,sizeof item.id,"plex-%d",id);
     snprintf(item.name,sizeof item.name,"%s",title);
     snprintf(item.type,sizeof item.type,"%s",episode?"Episode":"Movie");
-    statsovl_session_begin(plex_settings.stats || plex_settings.advanced);
     plex_seek_ms=-1;
     plex_finished_movie=false;
     plex_sidecar_loaded=subtitle!=nullptr;
@@ -2605,6 +2658,5 @@ int show_plex_player(const char *title,int id,int duration_ms,bool episode,const
     show_player_run(&item,(u32)(plan.offset_ms/1000),NULL,&input);
     plex_sidecar_loaded=false;
     plex_choices=nullptr;
-    statsovl_session_end();
     return plex_finished_movie?-2:plex_seek_ms;
 }

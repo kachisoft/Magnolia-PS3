@@ -9,7 +9,8 @@ CXXFLAGS += -I../source/api -I../source/net -I../source/i18n
 PGS_SRC := ../source/player/subtitles_pgs.c
 
 TESTS := test_jbuf_order test_plex_library test_plex_play_plan test_plex_playback \
-         test_plex_playback_worker test_plex_stability test_subtitles test_video_geometry
+         test_plex_playback_worker test_plex_stability test_subtitles test_video_geometry \
+         test_plex_range_cache test_plex_range_cache_12
 SYNTHETIC_MEDIA_TESTS := test_plex_playback test_plex_playback_worker
 
 .PHONY: all check clean
@@ -35,9 +36,10 @@ test_plex_playback: test_plex_playback.c ../source/api/plex_playback.c ../source
 	$(CC) $(CFLAGS) -Wextra -Werror -I../source/api -o $@ $^
 
 test_plex_playback_worker: test_plex_playback_worker.cpp ../source/net/plex_playback_worker.cpp ../source/api/plex_playback.c ../source/video/h264_sps.c ../source/api/plex_play_plan.c
-	$(CXX) $(CXXFLAGS) -std=c++11 -Wextra -Werror -pthread -Iplex_stubs -I../source/util -I../third_party/monocypher -o $@ $^
+	$(CXX) $(CXXFLAGS) -std=c++11 -Wextra -Werror -pthread -Wl,--wrap=malloc -Iplex_stubs -I../source/util -I../third_party/monocypher -o $@ $^
 
-test_plex_stability: test_plex_stability.cpp ../source/util/magnolia_storage.cpp ../source/util/plex_settings.cpp ../source/util/vquality.cpp ../source/player/core/plex_rebuffer.h
+test_plex_stability: test_plex_stability.cpp ../source/util/magnolia_storage.cpp ../source/util/plex_settings.cpp ../source/util/vquality.cpp ../source/util/statsovl.cpp ../source/player/core/plex_rebuffer.h \
+                     ../source/player/core/plex_playback_diag.h ../source/player/core/scrub_motion.h ../source/util/playback_memory_samples.h
 	$(CXX) $(CXXFLAGS) -std=c++11 -Wextra -Werror -Ihoststub -I../source/util -I../source/player/core -I../source/audio -o $@ $(filter %.cpp,$^)
 
 test_subtitles: test_subtitles.cpp ../source/player/subtitles.cpp ../source/player/subtitles.h ../source/player/core/subtitle_timing.h $(PGS_SRC)
@@ -45,3 +47,6 @@ test_subtitles: test_subtitles.cpp ../source/player/subtitles.cpp ../source/play
 
 test_video_geometry: test_video_geometry.cpp ../source/video/video_geometry.h ../source/video/h264_sps.c ../source/video/h264_sps.h
 	$(CXX) $(CXXFLAGS) -Wextra -Werror -I../source/video -o $@ test_video_geometry.cpp ../source/video/h264_sps.c
+
+test_plex_range_cache test_plex_range_cache_12: test_plex_range_cache.c ../source/net/plex_range_cache.c ../source/net/plex_range_cache.h
+	$(CC) $(CFLAGS) -Wextra -Werror -pthread -I../source/net -DPLEX_RANGE_WINDOWS=$(if $(filter %_12,$@),12,6) -o $@ $(filter %.c,$^)

@@ -32,10 +32,10 @@ Use the same Nix shell and SDK environment. The build refuses to overwrite an ex
 ```sh
 make -j8 pkg
 python3 tools/verify_pkg.py
-(cd outputs && sha256sum Magnolia-PS3-v1.0.0.pkg)
+(cd outputs && sha256sum Magnolia-PS3-v1.0.1.pkg)
 ```
 
-Version 1.0.0 produces `outputs/Magnolia-PS3-v1.0.0.pkg`. The verifier checks the executable, title identity, XMB category and packaged resources. Install from Package Manager and launch Magnolia under **TV/Video Services**.
+Version 1.0.1 produces `outputs/Magnolia-PS3-v1.0.1.pkg`. The verifier checks the executable, title identity, XMB category and packaged resources. Install from Package Manager and launch Magnolia under **TV/Video Services**.
 
 Magnolia creates `/dev_hdd0/game/MGNL00001/USRDIR/data/` for credentials, settings, caches and logs. Keep its contents private. The PKG contains static resources and the executable.
 

@@ -4,6 +4,8 @@
 
 **TL;DR: I wanted to watch Plex on my CRT TV, so I made this.**
 
+**[Download the latest release](https://github.com/kachisoft/Magnolia-PS3/releases/latest)**
+
 Magnolia is an unofficial native Plex client for PlayStation 3, developed by KachiSoft.
 
 What started as a personal project to watch movies and TV shows on a CRT without relying on HDMI-to-analog converters grew into a full Plex client that I use as my main media player.

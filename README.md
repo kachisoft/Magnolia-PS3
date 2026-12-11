@@ -47,7 +47,11 @@ Magnolia uses original-container Ranges for compatible media and requests Plex H
 | HTTP HLS | 4 Mbps video target | 10 Mbps video target | No client bitrate target |
 | HTTPS media | 5 Mbps combined budget | 5 Mbps combined budget | 5 Mbps combined budget |
 
-These are software planning limits intended to support stable playback.
+Ranges uses a 12 MiB cache and continuously prefetches toward 10 MiB of contiguous media ahead of playback. HLS uses a 12 MiB buffer. Both refill before playback starts, after seeks and during recovery from starvation.
+
+Standard is the default. Unlimited removes client-imposed HTTP bitrate limits while keeping the same media and hardware compatibility checks. All three modes use the same HTTPS budget. Higher bitrate playback still depends on the media, server and network.
+
+Hold Left or Right to move through the seek bar progressively faster, then press Cross to seek. Startup and seek loading use a black background. Press SELECT during playback to toggle Player Stats. The overlay shows the transport, bitrate policy, buffer levels, network delivery, decoder activity and sampled free memory. Choose whether it opens automatically in Settings.
 
 ## Audio
 
